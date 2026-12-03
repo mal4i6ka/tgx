@@ -525,6 +525,23 @@ class Direct:
                  "вид": type(getattr(m, "media", None)).__name__.replace("MessageMedia", "")}
                 for m in (result or [])]
 
+    async def invite(self, bot: Any, users: Sequence[Any]) -> dict[str, Any]:
+        """Позвать людей в бота (слой 234). Из вашего аккаунта.
+
+        Каждый получит в чате с ботом отметку «вас пригласил такой-то», а у
+        бота в настройках чата появится, кто его позвал. Так делают официальные
+        клиенты; Telethon до слоя 234 ещё не дошёл, поэтому вызов из
+        `tgx_tl_compat`.
+        """
+        import tgx_tl_compat
+
+        if not users:
+            raise BotError("кого звать? перечислите хотя бы одного человека")
+        entity = await self.client.get_input_entity(bot)
+        people = [await self.client.get_input_entity(u) for u in users]
+        ok = await self._call(tgx_tl_compat.InviteUsersToBotRequest(bot=entity, users=people))
+        return {"бот": str(bot), "позваны": [str(u) for u in users], "ok": bool(ok)}
+
     # --- ниже то, что требует сессии самого бота ---
 
     async def token(self, bot: Any, *, revoke: bool = False) -> str:

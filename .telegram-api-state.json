@@ -2,7 +2,7 @@
   "layer": 233,
   "telethon": "1.46.0",
   "bot_api": "10.5",
-  "checked_at": "2026-11-30",
+  "checked_at": "2026-12-03",
   "bot_api_release_date": "2026-11-22",
   "changelog": "https://core.telegram.org/bots/api-changelog",
   "sdk": {
@@ -18,5 +18,14 @@
   },
   "upstream_layer": 234,
   "upstream_layer_source": "tdesktop api.tl, 2026-11-22 (cfcbbde7)",
-  "pending": "слой 234 ждёт Telethon: на PyPI последний 1.46.0 (слой 233)"
+  "pending": "слой 234 ждёт Telethon (на PyPI 1.46.0, слой 233); inviteUsersToBot, aicompose.setChatStyle и фильтры getForumTopics обойдены вручную в bin/tgx_tl_compat.py",
+  "handwritten_tl": {
+    "target_layer": 234,
+    "module": "bin/tgx_tl_compat.py",
+    "methods": [
+      "messages.inviteUsersToBot",
+      "aicompose.setChatStyle",
+      "messages.getForumTopics (closed, icon_emoji_id)"
+    ]
+  }
 }

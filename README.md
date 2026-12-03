@@ -671,6 +671,7 @@ tgx guard journal
 tgx forum on @группа --tabs on      # включить форум (только владелец)
 tgx forum sidebar @группа on        # темы боковой панелью (слой 233, Telethon 1.46)
 tgx forum topics @группа            # список; --search ищет по названию
+tgx forum topics @группа --closed   # только закрытые (--open — открытые, --icon ID — с иконкой)
 tgx forum icons                     # иконки, доступные без Premium
 tgx forum create @группа "Релизы" --color зелёный
 tgx forum create @группа "Идеи" --emoji 5312536423851630001
@@ -978,6 +979,7 @@ tgx bot mine                              # ваши боты, одним выз
 tgx bot commands tgx_ops_bot              # команды глазами пользователя
 tgx bot menu-get tgx_ops_bot              # какая сейчас кнопка-меню
 tgx bot previews tgx_ops_bot              # картинки до запуска
+tgx bot invite tgx_ops_bot @аня @борис    # позвать людей в бота (слой 234)
 tgx bot group-rights tgx_ops_bot --pin --delete
 tgx bot create "Имя" myhelperbot --manager tgx_ops_bot   # если право выдано
 ```
@@ -1070,6 +1072,8 @@ tgx ai tone-example viking
 tgx ai tone-new "Сухо" "Пиши коротко и без прилагательных" --credit
 tgx ai tone-save чужой-тон
 tgx ai tone-delete мой-тон --confirm-to @me      # исчезнет у всех, кто поставил
+tgx ai chat-style @чат --tone zen --to en        # стиль правки для чата (слой 234)
+tgx ai chat-style @чат --clear
 ```
 
 ## Пересказ и перевод

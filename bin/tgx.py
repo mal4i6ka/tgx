@@ -2163,7 +2163,9 @@ async def cmd_forum(args: argparse.Namespace) -> None:
         peer = await resolve_peer(client, args.chat) if getattr(args, "chat", None) else None
 
         if command == "topics":
-            rows = await forum.topics(peer, query=args.search, limit=args.limit)
+            rows = await forum.topics(peer, query=args.search, limit=args.limit,
+                                      closed=True if args.closed else False if args.open else None,
+                                      icon_emoji_id=args.icon)
             if args.jsonl:
                 print_jsonl(rows)
             else:
@@ -3420,6 +3422,15 @@ async def cmd_ai(args: argparse.Namespace) -> None:
             args.tone, unsave=command == "tone-forget")))
         return
 
+    if command == "chat-style":
+        async def apply(c):
+            peer = await resolve_peer(c, args.peer)
+            return await tgx_ai.ChatStyle(c).set(
+                peer, tone=args.tone or "", to_lang=args.to or "", emojify=args.emojify,
+                proofread=args.proofread, clear=args.clear)
+        render.emit(await _with_user(apply))
+        return
+
     if command == "tone-delete":
         await gated_or_die(None, args, f"удалить свой тон «{args.tone}»",
                            "тон исчезнет у всех, кто его установил", danger=True)
@@ -4158,6 +4169,11 @@ async def cmd_bot(args: argparse.Namespace) -> None:
     if command == "menu-get":
         render.emit(await _with_bot(
             args.username, lambda s: tgx_bots.Direct(s.client).menu_button(args.user)))
+        return
+
+    if command == "invite":
+        render.emit(await _with_user(
+            lambda c: tgx_bots.Direct(c).invite(args.username, args.users)))
         return
 
     if command == "previews":
@@ -5790,6 +5806,14 @@ def build_parser() -> argparse.ArgumentParser:
         parser = ai_sub.add_parser(name, help=help_text)
         parser.add_argument("tone")
 
+    a_style = ai_sub.add_parser("chat-style", help="стиль правки, закреплённый за чатом")
+    a_style.add_argument("peer")
+    a_style.add_argument("--tone", help=f"тон: {', '.join(tgx_ai.BUILT_IN)} или свой")
+    a_style.add_argument("--to", help="переводить на этот язык: en, de…")
+    a_style.add_argument("--emojify", action="store_true", help="расставлять эмодзи")
+    a_style.add_argument("--proofread", action="store_true", help="вычитывать")
+    a_style.add_argument("--clear", action="store_true", help="снять стиль с чата")
+
     a_del = ai_sub.add_parser("tone-delete",
                               help="удалить свой тон насовсем (требует подтверждения)")
     a_del.add_argument("tone")
@@ -5828,6 +5852,10 @@ def build_parser() -> argparse.ArgumentParser:
     b_mget = bot_sub.add_parser("menu-get", help="какая сейчас кнопка-меню")
     b_mget.add_argument("username")
     b_mget.add_argument("--user", help="для кого смотреть; по умолчанию общая")
+
+    b_inv = bot_sub.add_parser("invite", help="позвать людей в бота: им придёт приглашение")
+    b_inv.add_argument("username", help="бот")
+    b_inv.add_argument("users", nargs="+", help="кого звать: @имя, телефон или id")
 
     b_prev = bot_sub.add_parser("previews", help="картинки-превью бота до запуска")
     b_prev.add_argument("username")
@@ -7399,6 +7427,10 @@ def build_parser() -> argparse.ArgumentParser:
     f_list = fr_sub.add_parser("topics", help="темы форума; --search ищет по названию")
     f_list.add_argument("chat")
     f_list.add_argument("--search", help="искать по названию")
+    f_state = f_list.add_mutually_exclusive_group()
+    f_state.add_argument("--closed", action="store_true", help="только закрытые темы")
+    f_state.add_argument("--open", action="store_true", help="только открытые темы")
+    f_list.add_argument("--icon", type=int, help="только темы с этой эмодзи-иконкой (id)")
     f_list.add_argument("--limit", type=int, default=100)
     f_list.add_argument("--jsonl", action="store_true")
 
