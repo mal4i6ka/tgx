@@ -2829,6 +2829,12 @@ async def cmd_send(args: argparse.Namespace) -> None:
         peer = await resolve_peer(client, args.peer)
         import tgx_media
 
+        # Платные ветки шлют raw-запросы — им comment_to нужно резолвить самим,
+        # как это делает Telethon внутри send_message/send_file.
+        comment_reply_peer, comment_reply_to = None, None
+        if args.comment_to is not None:
+            comment_reply_peer, comment_reply_to = await client._get_comment_data(
+                peer, args.comment_to)
         files = [str(Path(f).expanduser()) for f in (args.file or [])]
         body, entities = tgx_format.parse(args.message or "", args.parse_mode)
         schedule = None
@@ -2843,11 +2849,14 @@ async def cmd_send(args: argparse.Namespace) -> None:
             media = await tgx_media.video_with_cover(
                 client, Path(files[0]),
                 Path(args.cover).expanduser() if args.cover else None, args.start_at)
+            target = comment_reply_peer if comment_reply_peer else peer
+            reply_to_id = comment_reply_to if comment_reply_to else args.reply_to
             result = await client(functions.messages.SendMediaRequest(
-                peer=peer, media=media, message=body, entities=entities or None,
+                peer=target, media=media, message=body, entities=entities or None,
                 random_id=helpers.generate_random_long(),
-                reply_to=types.InputReplyToMessage(reply_to_msg_id=args.reply_to)
-                if args.reply_to else None,
+                allow_paid_stars=args.stars,
+                reply_to=types.InputReplyToMessage(reply_to_msg_id=reply_to_id)
+                if reply_to_id else None,
                 silent=args.silent or None))
             sent_id = 0
             for update in getattr(result, "updates", None) or []:
@@ -2859,6 +2868,43 @@ async def cmd_send(args: argparse.Namespace) -> None:
             return
 
         if files:
+            if args.stars and len(files) > 1:
+                raise SystemExit("--stars работает с одним файлом: альбомы Telegram "
+                                 "не даёт отправить как платные")
+            if args.stars:
+                # Платный файл: send_file не знает allow_paid_stars, поэтому
+                # повторяем его внутренний путь — _file_to_media + raw-запрос.
+                thumb = tgx_media.poster_frame(Path(files[0])) if not args.as_document \
+                    and tgx_media.is_video_file(files[0]) else None
+                _, media, _ = await client._file_to_media(
+                    files[0],
+                    force_document=args.as_document,
+                    voice_note=args.voice,
+                    video_note=args.video_note,
+                    supports_streaming=not args.as_document and tgx_media.is_video_file(files[0]),
+                    thumb=thumb,
+                )
+                if not media:
+                    raise SystemExit(f"не получилось превратить в медиа: {files[0]}")
+                target = comment_reply_peer if comment_reply_peer else peer
+                reply_to_id = comment_reply_to if comment_reply_to else args.reply_to
+                result = await client(functions.messages.SendMediaRequest(
+                    peer=target, media=media, message=body,
+                    entities=entities or None,
+                    random_id=helpers.generate_random_long(),
+                    allow_paid_stars=int(args.stars),
+                    schedule_date=schedule,
+                    reply_to=types.InputReplyToMessage(reply_to_msg_id=reply_to_id)
+                    if reply_to_id else None,
+                    silent=args.silent or None))
+                sent_id = 0
+                for update in getattr(result, "updates", None) or []:
+                    sent_id = (getattr(update, "id", 0)
+                               or getattr(getattr(update, "message", None), "id", 0) or sent_id)
+                render.emit({"ok": True, "chat_id": getattr(peer, "id", None),
+                             "message_id": sent_id, "files": 1,
+                             "paid_stars": int(args.stars)})
+                return
             sent = await client.send_file(
                 peer,
                 files if len(files) > 1 else files[0],
@@ -2886,12 +2932,15 @@ async def cmd_send(args: argparse.Namespace) -> None:
                 if entity_kind(peer) in {"channel", "group"}:
                     raise PeerError("эффекты работают только в личных чатах — "
                                     "в группе и канале Telegram их не принимает")
+                target = comment_reply_peer if comment_reply_peer else peer
+                reply_to_id = comment_reply_to if comment_reply_to else args.reply_to
                 result = await client(functions.messages.SendMessageRequest(
-                    peer=peer, message=body, entities=entities or None,
+                    peer=target, message=body, entities=entities or None,
                     random_id=helpers.generate_random_long(), effect=int(args.effect),
+                    allow_paid_stars=args.stars,
                     no_webpage=args.no_preview or None, silent=args.silent or None,
-                    reply_to=types.InputReplyToMessage(reply_to_msg_id=args.reply_to)
-                    if args.reply_to else None))
+                    reply_to=types.InputReplyToMessage(reply_to_msg_id=reply_to_id)
+                    if reply_to_id else None))
                 sent_id = 0
                 for update in getattr(result, "updates", None) or []:
                     sent_id = (getattr(update, "id", 0)
@@ -2899,11 +2948,32 @@ async def cmd_send(args: argparse.Namespace) -> None:
                 render.emit({"ok": True, "chat_id": getattr(peer, "id", None),
                              "message_id": sent_id, "effect": args.effect})
                 return
-            sent = await client.send_message(
-                peer, body, parse_mode=None, formatting_entities=entities or None,
-                link_preview=not args.no_preview, silent=args.silent or None, schedule=schedule,
-                comment_to=args.comment_to, reply_to=None if args.comment_to else args.reply_to,
-            )
+            if args.stars:
+                # Платное сообщение: Telethon send_message не знает allow_paid_stars,
+                # поэтому сырой запрос — так же, как для эффектов.
+                target = comment_reply_peer if comment_reply_peer else peer
+                reply_to_id = comment_reply_to if comment_reply_to else args.reply_to
+                result = await client(functions.messages.SendMessageRequest(
+                    peer=target, message=body, entities=entities or None,
+                    random_id=helpers.generate_random_long(),
+                    allow_paid_stars=int(args.stars),
+                    no_webpage=args.no_preview or None, silent=args.silent or None,
+                    schedule_date=schedule,
+                    reply_to=types.InputReplyToMessage(reply_to_msg_id=reply_to_id)
+                    if reply_to_id else None))
+                sent_id = 0
+                for update in getattr(result, "updates", None) or []:
+                    sent_id = (getattr(update, "id", 0)
+                               or getattr(getattr(update, "message", None), "id", 0) or sent_id)
+                render.emit({"ok": True, "chat_id": getattr(peer, "id", None),
+                             "message_id": sent_id, "paid_stars": int(args.stars)})
+                return
+            else:
+                sent = await client.send_message(
+                    peer, body, parse_mode=None, formatting_entities=entities or None,
+                    link_preview=not args.no_preview, silent=args.silent or None, schedule=schedule,
+                    comment_to=args.comment_to, reply_to=None if args.comment_to else args.reply_to,
+                )
         render.emit({"ok": True, "chat_id": getattr(peer, "id", None), "message_id": sent.id, "files": len(files)})
     finally:
         await client.disconnect()
@@ -7583,8 +7653,9 @@ def build_parser() -> argparse.ArgumentParser:
     snd.add_argument("--no-preview", action="store_true", help="без превью ссылок")
     snd.add_argument("--schedule", help="отложить: ISO-время, например 2026-08-29T10:00")
     snd.add_argument("--effect", help="id эффекта при отправке; список — tgx effects")
+    snd.add_argument("--stars", type=int,
+                     help="сколько звёзд заплатить за сообщение (кнопка со звездой)")
     snd.set_defaults(func=cmd_send)
-
     ef = sub.add_parser("effects", help="эффекты сообщений: анимация при отправке")
     ef.add_argument("--search", help="фильтр по эмодзи")
     ef.add_argument("--limit", type=int, default=40)
