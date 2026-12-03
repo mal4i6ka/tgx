@@ -4759,6 +4759,110 @@ def button_layer_regression() -> None:
     check("классы кнопок упоминает только tgx_buttons", not strays)
 
 
+async def tl_compat_regression() -> None:
+    """Слой 234 руками, пока Telethon не дошёл. Номер конструктора, ошибившийся
+    на один бит, сервер примет за чужой вызов — поэтому номера сверяются с
+    текстом схемы тем же правилом, каким их считает генератор Telethon."""
+    import re
+    import zlib
+
+    from telethon.extensions import BinaryReader
+    from telethon.tl import functions, types
+    from telethon.tl.alltlobjects import LAYER, tlobjects
+
+    import tgx_ai
+    import tgx_bots
+    import tgx_forum
+    import tgx_tl_compat as C
+
+    def infer_id(line: str) -> int:
+        rep = (line.replace(":bytes ", ":string ").replace("?bytes ", "?string ")
+               .replace("<", " ").replace(">", "").replace("{", "").replace("}", ""))
+        return zlib.crc32(re.sub(r" \w+:flags\d*\.\d+\?true", "", rep).encode())
+
+    for cls, line in C.SCHEMA.items():
+        check(f"{cls.__name__[1:]}: номер совпадает со схемой",
+              cls.CONSTRUCTOR_ID == infer_id(line))
+        result = line.rsplit("= ", 1)[1]
+        check(f"{cls.__name__[1:]}: тип результата совпадает",
+              cls.SUBCLASS_OF_ID == zlib.crc32(result.encode()))
+
+    check("ручные классы — только пока Telethon ниже 234", C.HANDWRITTEN == (LAYER < 234))
+    check("классы Telethon не подменены",
+          tlobjects.get(0x3BA47BFF) is not C._GetForumTopicsRequest
+          and (not C.HANDWRITTEN or C.GetForumTopicsRequest is C._GetForumTopicsRequest))
+
+    peer = types.InputPeerChannel(channel_id=5, access_hash=7)
+    user = types.InputUser(user_id=9, access_hash=11)
+    tone = types.InputAiComposeToneDefault(tone="zen")
+    samples = (
+        C._InviteUsersToBotRequest(bot=user, users=[user, types.InputUserSelf()]),
+        C._InputAiComposeStyle(proofread=True, tone=tone, to_lang="en"),
+        C._SetChatStyleRequest(peer=peer, style=C._InputAiComposeStyle(emojify=True)),
+        C._SetChatStyleRequest(peer=peer),
+        C._GetForumTopicsRequest(peer=peer, offset_date=None, offset_id=0, offset_topic=0,
+                                 limit=50, q="релиз", icon_emoji_id=123, closed=False),
+        C._GetForumTopicsRequest(peer=peer, offset_date=None, offset_id=3, offset_topic=4,
+                                 limit=10, closed=True),
+    )
+    for obj in samples:
+        raw = bytes(obj)
+        reader = BinaryReader(raw)
+        reader.read_int()
+        back = type(obj).from_reader(reader)
+        check(f"{type(obj).__name__[1:]} читается обратно тем же",
+              type(back) is type(obj) and bytes(back) == raw)
+
+    # closed=False — это «только открытые», а не «фильтра нет»: флаг ставится.
+    open_only = bytes(samples[4])
+    check("«только открытые» уходит флагом и boolFalse",
+          open_only[4:8] == (1 | 2 | 4).to_bytes(4, "little") and b"7\x97y\xbc" in open_only)
+
+    sent = []
+
+    class Server:
+        async def get_input_entity(self, peer):
+            return peer
+
+        async def __call__(self, request):
+            sent.append(request)
+            return types.messages.ForumTopics(count=0, topics=[], messages=[], chats=[],
+                                              users=[], pts=0) \
+                if "ForumTopics" in type(request).__name__ else True
+
+    forum = tgx_forum.Forum(Server())
+    await forum.topics(peer)
+    check("без фильтра темы идут обычным вызовом Telethon",
+          type(sent[-1]) is functions.messages.GetForumTopicsRequest)
+    await forum.topics(peer, closed=True)
+    check("фильтр закрытых уходит вызовом слоя 234",
+          sent[-1].CONSTRUCTOR_ID == 0xC68C219A and sent[-1].closed is True)
+
+    style = tgx_ai.ChatStyle(Server())
+    refused = False
+    try:
+        await style.set(peer)
+    except tgx_ai.AIError:
+        refused = True
+    check("стиль чата без единого указания отвергается", refused)
+    done = await style.set(peer, tone="viking", to_lang="de")
+    check("стиль чата уходит с тоном и языком",
+          sent[-1].style.to_lang == "de" and type(sent[-1].style.tone).__name__
+          == "InputAiComposeToneDefault" and done["стиль"]["тон"] == "viking")
+    done = await style.set(peer, clear=True)
+    check("--clear снимает стиль пустым полем", sent[-1].style is None and done["стиль"] == "снят")
+
+    refused = False
+    try:
+        await tgx_bots.Direct(Server()).invite(user, [])
+    except tgx_bots.BotError:
+        refused = True
+    check("позвать в бота никого — отказ", refused)
+    out = await tgx_bots.Direct(Server()).invite("@somebot", ["@a", "@b"])
+    check("приглашение в бота уходит одним вызовом на всех",
+          sent[-1].CONSTRUCTOR_ID == 0x1DB7EFFB and len(sent[-1].users) == 2 and out["ok"])
+
+
 async def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     scratch_regression()
@@ -4770,6 +4874,7 @@ async def main() -> int:
     await business_regression()
     appearance_regression()
     await forum_regression()
+    await tl_compat_regression()
     await transcribe_regression()
     await guard_regression()
     await contacts_regression()
