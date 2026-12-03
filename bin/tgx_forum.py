@@ -160,18 +160,33 @@ class Forum:
         return {"view_as_messages": bool(enabled)}
 
     # ── чтение ───────────────────────────────────────────────────────────────
-    async def topics(self, chat: Any, query: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
-        """Список тем; `query` ищет по названию. Сервер отдаёт страницами."""
+    async def topics(self, chat: Any, query: str | None = None, limit: int = 100, *,
+                     closed: bool | None = None,
+                     icon_emoji_id: int | None = None) -> list[dict[str, Any]]:
+        """Список тем; `query` ищет по названию. Сервер отдаёт страницами.
+
+        `closed` (True — только закрытые, False — только открытые) и
+        `icon_emoji_id` отбирает сам сервер (слой 234): отбор на нашей стороне
+        постранично отдавал бы неполные страницы и врал бы про «больше нет».
+        """
         from telethon.tl import functions
 
+        import tgx_tl_compat
+
+        filtered = closed is not None or icon_emoji_id is not None
         entity = await self.client.get_input_entity(chat)
         found: list[dict[str, Any]] = []
         offset_date, offset_id, offset_topic = None, 0, 0
         while len(found) < limit:
-            result = await self.client(functions.messages.GetForumTopicsRequest(
-                peer=entity, offset_date=offset_date, offset_id=offset_id,
-                offset_topic=offset_topic, limit=min(100, limit - len(found)),
-                q=query or None))
+            page = dict(peer=entity, offset_date=offset_date, offset_id=offset_id,
+                        offset_topic=offset_topic, limit=min(100, limit - len(found)),
+                        q=query or None)
+            if filtered:
+                request = tgx_tl_compat.GetForumTopicsRequest(
+                    **page, closed=closed, icon_emoji_id=icon_emoji_id)
+            else:
+                request = functions.messages.GetForumTopicsRequest(**page)
+            result = await self.client(request)
             batch = list(getattr(result, "topics", None) or [])
             if not batch:
                 break

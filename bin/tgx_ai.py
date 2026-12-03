@@ -279,3 +279,46 @@ class Tones:
 
         await self._call(functions.aicompose.DeleteToneRequest(tone=_tone(tone)))
         return {"тон": tone, "удалён": True}
+
+
+class ChatStyle:
+    """Стиль ИИ-правки, закреплённый за чатом (слой 234).
+
+    Официальные клиенты запоминают для чата, как править набранное: тон,
+    язык перевода, вычитку, эмодзи. Настройка живёт на сервере и видна во всех
+    ваших клиентах. Telethon до слоя 234 не дошёл — вызов из `tgx_tl_compat`.
+    """
+
+    def __init__(self, client: Any) -> None:
+        self.client = client
+
+    @staticmethod
+    def style(*, tone: str = "", to_lang: str = "", emojify: bool = False,
+              proofread: bool = False) -> Any:
+        import tgx_tl_compat
+
+        if not any((tone, to_lang, emojify, proofread)):
+            return None
+        return tgx_tl_compat.InputAiComposeStyle(
+            emojify=emojify or None, proofread=proofread or None,
+            tone=_tone(tone), to_lang=to_lang or None)
+
+    async def set(self, peer: Any, *, tone: str = "", to_lang: str = "",
+                  emojify: bool = False, proofread: bool = False,
+                  clear: bool = False) -> dict[str, Any]:
+        import tgx_tl_compat
+
+        style = None if clear else self.style(tone=tone, to_lang=to_lang,
+                                              emojify=emojify, proofread=proofread)
+        if style is None and not clear:
+            raise AIError("какой стиль? укажите --tone, --to, --emojify или --proofread; "
+                          "убрать стиль — --clear")
+        try:
+            await self.client(tgx_tl_compat.SetChatStyleRequest(peer=peer, style=style))
+        except Exception as exc:
+            raise _explain(exc) from exc
+        if style is None:
+            return {"стиль": "снят"}
+        return {"стиль": {k: v for k, v in (
+            ("тон", tone), ("перевод", to_lang),
+            ("эмодзи", emojify), ("вычитка", proofread)) if v}}
