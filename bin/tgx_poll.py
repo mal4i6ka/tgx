@@ -220,13 +220,35 @@ class Polls:
                 "quiz": quiz_answer is not None}
 
     async def vote(self, chat: Any, msg_id: int, choices: Sequence[int]) -> dict[str, Any]:
-        """Проголосовать. Пустой список снимает свой голос."""
+        """Проголосовать. Пустой список снимает свой голос.
+
+        Ключи вариантов читаются из самого опроса: боты-капча и викторины
+        шлют ASCII-ключи (b'0', b'1'...), а не bytes([index]) — по нарисованному
+        ключю сервер отвечает OPTION_INVALID."""
         from telethon.tl import functions
 
         peer = await self.client.get_input_entity(chat)
+        if not choices:
+            # Снятие голоса не зависит от опроса: пустой список серверу всё равно нужен,
+            # а сам опрос к этому моменту может быть уже закрыт или удалён.
+            result = await self.client(functions.messages.SendVoteRequest(
+                peer=peer, msg_id=int(msg_id), options=[]))
+            return {"message_id": int(msg_id), "voted": "голос снят",
+                    **self._from_updates(result)}
+        message = await self.client.get_messages(peer, ids=int(msg_id))
+        answers = getattr(getattr(getattr(message, "media", None), "poll", None),
+                          "answers", None) or []
+        if not answers:
+            raise PollError(f"в сообщении {msg_id} нет опроса")
+        try:
+            keys = [answers[int(c)].option for c in choices]
+        except IndexError as exc:
+            raise PollError(
+                f"варианта с таким номером нет: {', '.join(str(c) for c in choices)}; "
+                f"опрос предлагает {len(answers)}") from exc
         try:
             result = await self.client(functions.messages.SendVoteRequest(
-                peer=peer, msg_id=int(msg_id), options=[option_key(int(c)) for c in choices]))
+                peer=peer, msg_id=int(msg_id), options=keys))
         except Exception as exc:
             raise self._explain(exc) from exc
         return {"message_id": int(msg_id), "voted": list(choices) or "голос снят",
