@@ -2,7 +2,7 @@
   "layer": 233,
   "telethon": "1.46.0",
   "bot_api": "10.5",
-  "checked_at": "2026-12-03",
+  "checked_at": "2026-12-05",
   "bot_api_release_date": "2026-11-22",
   "changelog": "https://core.telegram.org/bots/api-changelog",
   "sdk": {
@@ -16,16 +16,20 @@
     "telethon": "1.45.0",
     "bot_api": "10.4"
   },
-  "upstream_layer": 234,
-  "upstream_layer_source": "tdesktop api.tl, 2026-11-22 (cfcbbde7)",
-  "pending": "слой 234 ждёт Telethon (на PyPI 1.46.0, слой 233); inviteUsersToBot, aicompose.setChatStyle и фильтры getForumTopics обойдены вручную в bin/tgx_tl_compat.py",
+  "upstream_layer": 236,
+  "upstream_layer_source": "tdesktop api.tl, 2026-12-03 (235: 38dc2f5b, 236: 69d6e8ce)",
+  "pending": "слои 234–236 ждут Telethon (на PyPI 1.46.0, слой 233); inviteUsersToBot, aicompose.setChatStyle, фильтры getForumTopics (234) и reportNotSpam (235) обойдены вручную в bin/tgx_tl_compat.py; feed.*, виджеты профиля бота, dialog/peerSettings.spam — ждут Telethon; стейкинг и подарки — решает человек",
   "handwritten_tl": {
-    "target_layer": 234,
     "module": "bin/tgx_tl_compat.py",
-    "methods": [
-      "messages.inviteUsersToBot",
-      "aicompose.setChatStyle",
-      "messages.getForumTopics (closed, icon_emoji_id)"
-    ]
+    "methods": {
+      "234": [
+        "messages.inviteUsersToBot",
+        "aicompose.setChatStyle",
+        "messages.getForumTopics (closed, icon_emoji_id)"
+      ],
+      "235": [
+        "messages.reportNotSpam"
+      ]
+    }
   }
 }

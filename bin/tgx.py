@@ -3575,6 +3575,8 @@ async def cmd_safety(args: argparse.Namespace) -> None:
             await gated_or_die(client, args, f"пожаловаться на {args.peer} как на спам",
                                "жалобу нельзя отозвать", danger=True)
             render.emit(await safety.report_spam(peer))
+        elif command == "not-spam":
+            render.emit(await safety.not_spam(peer))
         elif command == "report":
             if args.option or args.comment:
                 await gated_or_die(client, args, f"отправить жалобу на {args.peer}",
@@ -5017,6 +5019,10 @@ def build_parser() -> argparse.ArgumentParser:
     s_rs = confirmable(sf_sub.add_parser(
         "report-spam", help="пожаловаться на спам (требует подтверждения)"))
     s_rs.add_argument("peer")
+
+    s_ns = sf_sub.add_parser(
+        "not-spam", help="«это не спам»: снять отметку спама, поставленную Telegram")
+    s_ns.add_argument("peer")
 
     s_rp = confirmable(sf_sub.add_parser(
         "report", help="жалоба по меню сервера: без варианта показывает меню"))
