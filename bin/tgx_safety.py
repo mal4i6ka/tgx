@@ -124,6 +124,16 @@ class Safety:
         await self._call(functions.messages.ReportSpamRequest(peer=peer))
         return {"жалоба": "отправлена как спам"}
 
+    async def not_spam(self, peer: Any) -> dict[str, Any]:
+        """«Это не спам» — снять отметку спама, поставленную самим Telegram.
+
+        Слой 235; Telethon до него не дошёл — вызов из `tgx_tl_compat`.
+        """
+        import tgx_tl_compat
+
+        await self._call(tgx_tl_compat.ReportNotSpamRequest(peer=peer))
+        return {"чат": "отмечен как не спам", "полоска": "сервер её больше не покажет"}
+
     async def report(self, peer: Any, ids: list[int], *, option: str = "",
                      comment: str = "") -> dict[str, Any]:
         """Жалоба по меню сервера.
