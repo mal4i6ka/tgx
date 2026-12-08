@@ -2,7 +2,7 @@
   "layer": 233,
   "telethon": "1.46.0",
   "bot_api": "10.5",
-  "checked_at": "2026-12-05",
+  "checked_at": "2026-12-08",
   "bot_api_release_date": "2026-11-22",
   "changelog": "https://core.telegram.org/bots/api-changelog",
   "sdk": {
@@ -16,9 +16,9 @@
     "telethon": "1.45.0",
     "bot_api": "10.4"
   },
-  "upstream_layer": 236,
-  "upstream_layer_source": "tdesktop api.tl, 2026-12-03 (235: 38dc2f5b, 236: 69d6e8ce)",
-  "pending": "слои 234–236 ждут Telethon (на PyPI 1.46.0, слой 233); inviteUsersToBot, aicompose.setChatStyle, фильтры getForumTopics (234) и reportNotSpam (235) обойдены вручную в bin/tgx_tl_compat.py; feed.*, виджеты профиля бота, dialog/peerSettings.spam — ждут Telethon; стейкинг и подарки — решает человек",
+  "upstream_layer": 237,
+  "upstream_layer_source": "tdesktop api.tl, 2026-12-03 (235: 38dc2f5b, 236: 69d6e8ce), 2026-12-07 (237: 0828b3c1)",
+  "pending": "слои 234–237 ждут Telethon (на PyPI 1.46.0, слой 233); inviteUsersToBot, aicompose.setChatStyle, фильтры getForumTopics (234) и reportNotSpam (235) обойдены вручную в bin/tgx_tl_compat.py; feed.* (в 237 — настройки ленты, перевод постов, скрытые каналы), виджеты профиля бота, dialog/peerSettings.spam, authorization.sim_bind_primary (237) — ждут Telethon; привязка к SIM (account.*SimBind*, 237) — неприменима терминалу; стейкинг и подарки — решает человек",
   "handwritten_tl": {
     "module": "bin/tgx_tl_compat.py",
     "methods": {
@@ -31,5 +31,17 @@
         "messages.reportNotSpam"
       ]
     }
+  },
+  "not_applicable": {
+    "237": [
+      "account.requestSimBind",
+      "account.confirmSimBind",
+      "account.requestSimBindOutbound",
+      "account.confirmSimBindOutbound",
+      "account.getSimBindState",
+      "account.reportSimState",
+      "account.reportSimBindDiagnostics",
+      "updateSimBindState"
+    ]
   }
 }
