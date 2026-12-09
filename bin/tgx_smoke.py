@@ -4788,6 +4788,9 @@ async def tl_compat_regression() -> None:
               cls.SUBCLASS_OF_ID == zlib.crc32(result.encode()))
 
     check("ручные классы — только пока Telethon ниже 234", C.HANDWRITTEN == (LAYER < 234))
+    check("«не спам» руками — только пока Telethon ниже 235",
+          C.HANDWRITTEN_235 == (LAYER < 235)
+          and (not C.HANDWRITTEN_235 or C.ReportNotSpamRequest is C._ReportNotSpamRequest))
     check("классы Telethon не подменены",
           tlobjects.get(0x3BA47BFF) is not C._GetForumTopicsRequest
           and (not C.HANDWRITTEN or C.GetForumTopicsRequest is C._GetForumTopicsRequest))
@@ -4804,6 +4807,7 @@ async def tl_compat_regression() -> None:
                                  limit=50, q="релиз", icon_emoji_id=123, closed=False),
         C._GetForumTopicsRequest(peer=peer, offset_date=None, offset_id=3, offset_topic=4,
                                  limit=10, closed=True),
+        C._ReportNotSpamRequest(peer=peer),
     )
     for obj in samples:
         raw = bytes(obj)
@@ -4861,6 +4865,12 @@ async def tl_compat_regression() -> None:
     out = await tgx_bots.Direct(Server()).invite("@somebot", ["@a", "@b"])
     check("приглашение в бота уходит одним вызовом на всех",
           sent[-1].CONSTRUCTOR_ID == 0x1DB7EFFB and len(sent[-1].users) == 2 and out["ok"])
+
+    import tgx_safety
+    out = await tgx_safety.Safety(Server()).not_spam(peer)
+    check("«не спам» уходит вызовом слоя 235 на этот чат",
+          sent[-1].CONSTRUCTOR_ID == 0xCBC097BB and sent[-1].peer is peer
+          and out["чат"] == "отмечен как не спам")
 
 
 async def main() -> int:

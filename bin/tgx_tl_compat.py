@@ -1,7 +1,9 @@
-"""Вызовы слоя 234, до которых Telethon ещё не дошёл.
+"""Вызовы слоёв 234–235, до которых Telethon ещё не дошёл.
 
-УБРАТЬ, КОГДА TELETHON ДОЙДЁТ ДО СЛОЯ 234: тогда модуль отдаёт классы самого
+УБРАТЬ, КОГДА TELETHON ДОЙДЁТ ДО СЛОЯ 235: тогда модуль отдаёт классы самого
 Telethon, а этот файл можно удалить, заменив импорты на `functions.*`/`types.*`.
+Каждый класс помнит свой слой: Telethon на 234 возьмёт свои классы слоя 234,
+а `reportNotSpam` (235) останется ручным.
 
 Зачем вообще обходить. Слой 234 вышел 22.11.2026, Telethon на PyPI остановился
 на 233. Официальные клиенты уже умеют то, что ниже, — и tgx без этого модуля
@@ -10,7 +12,10 @@ Telethon, а этот файл можно удалить, заменив имп�
 * `messages.inviteUsersToBot` — позвать людей в бота;
 * `aicompose.setChatStyle` — стиль ИИ-правки, закреплённый за чатом;
 * `messages.getForumTopics` с фильтрами `closed` и `icon_emoji_id` — сервер
-  сам отбирает закрытые/открытые темы и темы с иконкой, а не мы постранично.
+  сам отбирает закрытые/открытые темы и темы с иконкой, а не мы постранично;
+* `messages.reportNotSpam` (слой 235, 03.12.2026) — «Это не спам»: снять с
+  чата отметку спама, которую поставил сам Telegram. Официальные клиенты
+  показывают кнопку над таким чатом; tgx умел только пожаловаться.
 
 Как это устроено. Классы написаны так же, как их генерирует Telethon
 (`CONSTRUCTOR_ID`, `SUBCLASS_OF_ID`, `_bytes`, `from_reader`), и
@@ -37,8 +42,11 @@ from telethon.tl.alltlobjects import LAYER as TELETHON_LAYER, tlobjects
 from telethon.tl.tlobject import TLObject, TLRequest
 
 TARGET_LAYER = 234
-#: True — классы ниже написаны вручную; False — это классы самого Telethon.
+#: True — классы слоя 234 написаны вручную; False — это классы самого Telethon.
 HANDWRITTEN = TELETHON_LAYER < TARGET_LAYER
+#: То же для слоя 235.
+NOT_SPAM_LAYER = 235
+HANDWRITTEN_235 = TELETHON_LAYER < NOT_SPAM_LAYER
 
 _VECTOR = b"\x15\xc4\xb5\x1c"
 _TRUE = b"\xb5ur\x99"
@@ -217,6 +225,36 @@ class _GetForumTopicsRequest(TLRequest):
                    offset_topic=reader.read_int(), limit=reader.read_int())
 
 
+class _ReportNotSpamRequest(TLRequest):
+    """messages.reportNotSpam#cbc097bb peer:InputPeer = Bool"""
+
+    CONSTRUCTOR_ID = 0xCBC097BB
+    SUBCLASS_OF_ID = 0xF5B399AC
+
+    def __init__(self, peer: Any):
+        self.peer = peer
+
+    async def resolve(self, client, utils):
+        self.peer = utils.get_input_peer(await client.get_input_entity(self.peer))
+
+    def to_dict(self):
+        return {"_": "ReportNotSpamRequest",
+                "peer": self.peer.to_dict() if isinstance(self.peer, TLObject) else self.peer}
+
+    def _bytes(self):
+        return b"".join((struct.pack("<I", self.CONSTRUCTOR_ID), self.peer._bytes()))
+
+    @classmethod
+    def from_reader(cls, reader):
+        return cls(peer=reader.tgread_object())
+
+
+if HANDWRITTEN_235:
+    ReportNotSpamRequest: Any = _ReportNotSpamRequest
+    tlobjects.setdefault(_ReportNotSpamRequest.CONSTRUCTOR_ID, _ReportNotSpamRequest)
+else:  # Telethon дошёл до слоя 235
+    ReportNotSpamRequest = functions.messages.ReportNotSpamRequest
+
 if HANDWRITTEN:
     InviteUsersToBotRequest: Any = _InviteUsersToBotRequest
     SetChatStyleRequest: Any = _SetChatStyleRequest
@@ -243,4 +281,5 @@ SCHEMA = {
     _GetForumTopicsRequest: "messages.getForumTopics flags:# peer:InputPeer q:flags.0?string "
                             "icon_emoji_id:flags.1?long closed:flags.2?Bool offset_date:int "
                             "offset_id:int offset_topic:int limit:int = messages.ForumTopics",
+    _ReportNotSpamRequest: "messages.reportNotSpam peer:InputPeer = Bool",
 }
