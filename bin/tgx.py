@@ -2805,6 +2805,11 @@ def msg_with_buttons_to_obj(msg: Any) -> dict[str, Any]:
     return obj
 
 
+async def cmd_watch(args: argparse.Namespace) -> None:
+    import tgx_watch
+    await tgx_watch.watch(args, DATA, make_client, resolve_peer, PeerError)
+
+
 async def cmd_message_get(args: argparse.Namespace) -> None:
     client = await make_client()
     try:
@@ -7973,6 +7978,13 @@ def build_parser() -> argparse.ArgumentParser:
     ts.add_argument("namespace", choices=["channels", "messages", "account", "photos", "users"])
     ts.add_argument("--query")
     ts.set_defaults(func=cmd_tl_schema)
+
+    watch = sub.add_parser("watch", help="следить за входящими выбранных чатов (JSONL, с продолжением)")
+    watch.add_argument("peers", nargs="+", metavar="PEER")
+    watch.add_argument("--interval", type=int, default=120, metavar="SEC", help="пауза между обходами, по умолчанию 120 с")
+    watch.add_argument("--once", action="store_true", help="один обход и выход")
+    watch.add_argument("--text", action="store_true", help="включить текст входящих в stdout")
+    watch.set_defaults(func=cmd_watch)
 
     mg = sub.add_parser("message-get", help="get messages with inline/reply button metadata")
     mg.add_argument("peer", help="@username, phone, id, or part of dialog title")

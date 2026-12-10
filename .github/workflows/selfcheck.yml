@@ -63,6 +63,9 @@ jobs:
           .venv/bin/pip install -q -r requirements.txt ${{ matrix.telethon }}
           .venv/bin/python -c "import telethon; print('Telethon', telethon.__version__)"
 
+      - name: Монитор входящих без сети
+        run: .venv/bin/python -m unittest discover -s bin -p test_watch.py
+
       - name: Диагностика каналов без сети
         run: .venv/bin/python -m unittest discover -s bin -p test_channel_info.py
 
