@@ -655,6 +655,11 @@ def channel_row(channel: Any, full: Any = None) -> dict[str, Any]:
         "megagroup": bool(getattr(channel, "megagroup", False)),
         "verified": bool(getattr(channel, "verified", False)),
         "scam": bool(getattr(channel, "scam", False)),
+        # Keep absent fields unknown: support for paid messages is not an enabled inbox.
+        "monoforum": getattr(channel, "monoforum", None),
+        "linked_monoforum_id": getattr(channel, "linked_monoforum_id", None),
+        "broadcast_messages_allowed": getattr(channel, "broadcast_messages_allowed", None),
+        "send_paid_messages_stars": getattr(channel, "send_paid_messages_stars", None),
     }
     if full is not None:
         row.update({
@@ -669,7 +674,12 @@ def channel_row(channel: Any, full: Any = None) -> dict[str, Any]:
             "can_set_stickers": bool(getattr(full, "can_set_stickers", False)),
             "hidden_prehistory": bool(getattr(full, "hidden_prehistory", False)),
             "signatures": bool(getattr(full, "signatures", False)),
+            "paid_messages_available": getattr(full, "paid_messages_available", None),
+            "stargifts_available": getattr(full, "stargifts_available", None),
         })
+        stars = getattr(full, "send_paid_messages_stars", None)
+        if stars is not None:
+            row["send_paid_messages_stars"] = stars
     return row
 
 
@@ -2484,7 +2494,11 @@ async def cmd_channel_info(args: argparse.Namespace) -> None:
         await ensure_login(client)
         entity = await resolve_peer(client, args.peer)
         full = await client(functions.channels.GetFullChannelRequest(entity)) if isinstance(entity, Channel) else None
-        render.emit({"channel": channel_row(entity, getattr(full, "full_chat", None)), "raw_full": tl_to_plain(getattr(full, "full_chat", None)) if args.raw else None})
+        render.emit({
+            "channel": channel_row(entity, getattr(full, "full_chat", None)),
+            "raw_full": tl_to_plain(getattr(full, "full_chat", None)) if args.raw else None,
+            "raw_entity": tl_to_plain(entity) if args.raw else None,
+        })
     finally:
         await client.disconnect()
 
@@ -7460,7 +7474,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ci = sub.add_parser("channel-info", help="show channel/supergroup profile/admin metadata")
     ci.add_argument("peer")
-    ci.add_argument("--raw", action="store_true")
+    ci.add_argument("--raw", action="store_true", help="include raw_entity and raw_full Telegram objects")
     ci.set_defaults(func=cmd_channel_info)
 
     ce = sub.add_parser("channel-edit", help="edit channel/supergroup title/about/username/toggles")

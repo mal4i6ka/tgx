@@ -2012,6 +2012,15 @@ tgx chat-leave @oldchat --yes
 `channel-participants`, `channel-admin-set/remove`, `channel-ban/unban`,
 `channel-invite-add`, `invite-export/list`, `admin-log`.
 
+`tgx channel-info @channel` также показывает `linked_monoforum_id` (связанный
+inbox личных сообщений канала), `monoforum`, `broadcast_messages_allowed`,
+`send_paid_messages_stars` (цена входящего сообщения), `paid_messages_available`
+и `stargifts_available`. Отсутствующее поле остаётся `null`, а нулевая цена — `0`.
+Подарки, платные сообщения и предложенные посты — разные функции:
+`stargifts_available: true` не означает наличие предложки, а
+`paid_messages_available` не подтверждает включённый inbox. `--raw` добавляет
+оба объекта Telegram: `raw_entity` и `raw_full`. Команда ничего не отправляет.
+
 Агентам доступны чтение (`chat_details`, `list_members`) и созидательная часть
 записи: `create_chat`, `edit_chat`, `create_invite_link`, `set_slowmode`,
 `set_permissions`. Назначение админов, баны, удаление канала и выход из чатов
