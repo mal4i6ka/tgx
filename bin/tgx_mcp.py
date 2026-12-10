@@ -60,7 +60,7 @@ DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorl
 
 server = MCPServer(
     name="tgx",
-    version="1.0.0",
+    version="1.1.0",
     instructions=(
         "Telegram account access through the user's own tgx client.\n"
         "Read tools (list_chats, read_chat, search_messages, read_comments, list_folders,\n"

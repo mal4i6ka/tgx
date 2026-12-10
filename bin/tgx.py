@@ -68,7 +68,7 @@ import tgx_triage
 import tgx_stickers
 import tgx_stories
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 BASE = Path(os.environ.get("TGX_HOME", Path.home() / "telegram-cli-tools"))
 DATA = BASE / "data"
