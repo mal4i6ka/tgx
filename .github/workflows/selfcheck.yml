@@ -69,6 +69,9 @@ jobs:
       - name: Диагностика каналов без сети
         run: .venv/bin/python -m unittest discover -s bin -p test_channel_info.py
 
+      - name: Конкурентные подключения без сети
+        run: .venv/bin/python -m unittest discover -s bin -p test_session_lock.py
+
       # TGX_HOME — пустая временная папка: ни сессии, ни настроек, ни кэша
       # превью с чужой машины.
       - name: Самопроверка

@@ -1592,6 +1592,7 @@ MCP-сервер в другом процессе, и общего между н
 ```bash
 tgx window list                   # какие окна открыты
 tgx window read                   # что в окне и что в нём можно сделать
+                                  # http_errors — счётчики 4xx/5xx прокладки за жизнь окна
 tgx window do press_main          # нажать главную кнопку приложения
 tgx window do send_event --args '{"type":"theme_changed","data":{…}}'
 ```

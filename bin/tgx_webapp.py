@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import json
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import time
+from collections import deque
+from tgx_control import WindowHandler as BaseHTTPRequestHandler, WindowServer as ThreadingHTTPServer
 from typing import Any, Callable
 
 # Своя страница живёт не в корне.
@@ -38,7 +40,8 @@ ANSWERED = ("web_app_ready", "web_app_request_theme", "web_app_request_viewport"
             "web_app_setup_settings_button", "web_app_open_link", "web_app_data_send",
             "web_app_trigger_haptic_feedback", "web_app_set_header_color",
             "web_app_set_background_color", "web_app_request_safe_area",
-            "web_app_request_content_safe_area", "web_app_set_bottom_bar_color")
+            "web_app_request_content_safe_area", "web_app_set_bottom_bar_color",
+            "web_app_check_location", "web_app_request_location")
 
 # то, чего у нас нет: отвечаем отказом, а не молчанием
 REFUSED = {
@@ -145,6 +148,12 @@ const sent = [];
 // весь скрипт в мёртвой зоне — и вместе с ним всё, что определялось дальше,
 // включая навигацию. Ошибка при этом видна только в консоли браузера.
 let heard = false;
+const browserTrace = [];
+function browserEvent(kind) {
+  if (browserTrace.length === 64) browserTrace.shift();
+  browserTrace.push([Math.round(performance.now()), kind]);
+  announce();
+}
 
 function note(text, bad) {
   const line = document.createElement('div');
@@ -243,6 +252,9 @@ window.addEventListener('message', (event) => {
       reply('safe_area_changed', {top: 0, bottom: 0, left: 0, right: 0}); break;
     case 'web_app_request_content_safe_area':
       reply('content_safe_area_changed', {top: 0, bottom: 0, left: 0, right: 0}); break;
+    // Telegram LocationManager waits for a reply even on a host without geolocation.
+    case 'web_app_check_location': reply('location_checked', {available: false}); break;
+    case 'web_app_request_location': reply('location_requested', {available: false}); break;
     case 'web_app_setup_main_button':
       mainBtn.style.display = data.is_visible ? 'block' : 'none';
       mainBtn.textContent = data.text || '';
@@ -253,7 +265,7 @@ window.addEventListener('message', (event) => {
     case 'web_app_setup_back_button':
       backBtn.style.display = data.is_visible ? 'block' : 'none'; break;
     case 'web_app_open_link':
-      note('открывает ' + data.url); window.open(data.url, '_blank', 'noopener'); break;
+      browserEvent('open_link_requested'); window.open(data.url, '_blank', 'noopener'); break;
     case 'web_app_data_send':
       sent.push(data.data); note('прислало данные: ' + data.data);
       fetch('/sent', {method: 'POST', body: data.data}); break;
@@ -364,6 +376,7 @@ function snapshot() {
     'приложение отозвалось': heard,
     'где сейчас': where.textContent,
     журнал: [...log.children].map(x => x.textContent),
+    browser_trace: browserTrace.slice(),
     'прислано данных': sent.slice(),
   };
 }
@@ -646,8 +659,21 @@ document.getElementById('nav-reload').onclick = () => {
   try { inside().location.reload(); } catch (e) { frame.src = frame.src; }
 };
 document.getElementById('nav-home').onclick = () => { frame.src = HOME; };
-frame.addEventListener('load', () => { pretendPhone(inside() && inside().defaultView);
-                                       place(); announce(); });
+frame.addEventListener('load', () => {
+  const doc = inside();
+  browserEvent(doc ? 'app_frame_load' : 'app_frame_inaccessible');
+  if (doc) {
+    doc.addEventListener('load', e => {
+      if (e.target.tagName === 'IFRAME') browserEvent('child_frame_load');
+    }, true);
+    doc.addEventListener('securitypolicyviolation', e => {
+      browserEvent(e.effectiveDirective === 'frame-src' ? 'frame_csp_violation' : 'csp_violation');
+    });
+    doc.defaultView.addEventListener('error', () => browserEvent('script_error'));
+    doc.defaultView.addEventListener('unhandledrejection', () => browserEvent('unhandled_rejection'));
+  }
+  pretendPhone(doc && doc.defaultView); place(); announce();
+});
 pretendPhone(inside() && inside().defaultView);
 setInterval(place, 700);   // адрес меняется и без перезагрузки: маршрутизатор внутри
 place();
@@ -678,7 +704,18 @@ class Host:
         self.bridge = tgx_windows.Bridge()
         self.through = through
         self.phone = phone
+        self.http_errors: dict[int, int] = {}
+        self.http_errors_lock = threading.Lock()
+        self.started = time.monotonic()
+        self.trace = deque(maxlen=128)
+        # Polling requests can evict the very navigation or failure under investigation.
+        self.http_milestones = deque(maxlen=64)
+        self.request_seq = 0
         self.fetcher = None
+        # Direct mode: the app loads from its own origin and tgx never relays its
+        # requests. The host page then cannot read the app's DOM (other origin), so
+        # DOM tools are not offered there.
+        self.direct = not through
         # Происхождение известно заранее — иначе первый же запрос страницы
         # некуда направить: запасной путь узнаёт его лишь из ответа, а ответа
         # ещё нет.
@@ -782,11 +819,24 @@ class Host:
                     self.path = tgx_proxy.to_path(host.fetcher.origin + self.path)
                 length = int(self.headers.get("Content-Length") or 0)
                 body = self.rfile.read(length) if length else None
+                dest = self.headers.get("Sec-Fetch-Dest")
+                kind = dest if dest in ("document", "iframe", "script", "empty") else "other"
+                with host.http_errors_lock:
+                    host.request_seq += 1
+                    seq = host.request_seq
+                    host.trace.append((round(time.monotonic() - host.started, 3), seq, kind, "start"))
                 try:
                     code, headers, payload = host.fetcher.get(
                         self.path, method, dict(self.headers), body)
                 except ValueError as exc:
                     code, headers, payload = 400, {}, str(exc).encode()
+                with host.http_errors_lock:
+                    outcome = (round(time.monotonic() - host.started, 3), seq, kind, code)
+                    host.trace.append(outcome)
+                    if kind in ("iframe", "document") or code >= 400:
+                        host.http_milestones.append(outcome)
+                    if 400 <= code < 600:
+                        host.http_errors[code] = host.http_errors.get(code, 0) + 1
                 self.send_response(code)
                 for name, value in headers.items():
                     self.send_header(name, value)
@@ -805,11 +855,21 @@ class Host:
                     # даже когда её вкладка в фоне и таймеры придушены
                     return self._json(host.bridge.take_pending(wait=25.0))
                 if self.path.startswith("/mcp/snapshot"):
+                    with host.http_errors_lock:
+                        errors = host.http_errors.copy()
+                        trace = list(host.trace)
+                        milestones = list(host.http_milestones)
                     return self._json({"состояние": host.bridge.state,
+                                       "http_errors": errors,
+                                       "http_trace": trace,
+                                       "http_milestones": milestones,
                                        "действия": host.bridge.tools,
                                        "прислано": host.received,
                                        "просит закрыть": host.closed.is_set()})
                 self._ok(host.page().encode(), "text/html; charset=utf-8")
+
+            def do_HEAD(self) -> None:    # noqa: N802 — имя задаёт библиотека
+                self.do_GET()
 
             def _json(self, value: Any) -> None:
                 self._ok(json.dumps(value, ensure_ascii=False).encode(),
@@ -851,7 +911,7 @@ class Host:
         import tgx_windows
 
         self.thread.start()
-        tgx_windows.register(self.title, "мини-приложение", self.url)
+        tgx_windows.register(self.title, "мини-приложение", self.url, self.server.control_key)
         return self.url
 
     def wait(self, seconds: float) -> bool:

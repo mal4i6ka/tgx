@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -70,19 +71,25 @@ def _load() -> list[dict[str, Any]]:
 
 def _save(rows: list[dict[str, Any]]) -> None:
     DATA.mkdir(parents=True, exist_ok=True)
-    REGISTRY.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=DATA, delete=False) as tmp:
+        try:
+            json.dump(rows, tmp, ensure_ascii=False, indent=2)
+            tmp.flush()
+            os.replace(tmp.name, REGISTRY)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
 
 
-def register(name: str, kind: str, url: str) -> None:
+def register(name: str, kind: str, url: str, control_key: str) -> None:
     """Записать окно в реестр, вычистив мёртвые."""
-    rows = [r for r in _load() if _alive(int(r.get("pid", 0))) and r.get("url") != url]
-    rows.append({"имя": name, "вид": kind, "адрес": url, "pid": os.getpid(),
+    rows = [r for r in _load() if _alive(int(r.get("pid", 0))) and r.get("адрес") != url]
+    rows.append({"имя": name, "вид": kind, "адрес": url, "pid": os.getpid(), "_key": control_key,
                  "открыто": time.strftime("%H:%M:%S")})
     _save(rows)
 
 
 def unregister(url: str) -> None:
-    _save([r for r in _load() if r.get("url") != url])
+    _save([r for r in _load() if r.get("адрес") != url])
 
 
 def listing() -> list[dict[str, Any]]:
@@ -90,7 +97,7 @@ def listing() -> list[dict[str, Any]]:
     rows = [r for r in _load() if _alive(int(r.get("pid", 0)))]
     if len(rows) != len(_load()):
         _save(rows)
-    return rows
+    return [{k: v for k, v in r.items() if k != "_key"} for r in rows]
 
 
 def find(name: str = "") -> dict[str, Any]:
@@ -195,20 +202,30 @@ class Bridge:
 
 def _http(url: str, body: Any = None, timeout: float = 12.0) -> Any:
     """Короткий разговор с окном. Окно всегда на 127.0.0.1 — наружу не ходим."""
-    import urllib.error
-    import urllib.request
+    import http.client
+    from urllib.parse import urlsplit
 
-    if not url.startswith("http://127.0.0.1:"):
+    parts = urlsplit(url)
+    if parts.scheme != "http" or parts.hostname != "127.0.0.1" or not parts.port:
         raise WindowError("окна живут только на 127.0.0.1; чужой адрес не спрашиваем")
+    key = next((r.get("_key") for r in _load() if _root(r["адрес"]) == _root(url)), None)
+    if not key:
+        raise WindowError("нет ключа управления; закройте окно и откройте заново")
     data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
-    request = urllib.request.Request(url, data=data)
+    conn = http.client.HTTPConnection("127.0.0.1", parts.port, timeout=timeout)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as answer:
-            return json.loads(answer.read().decode() or "null")
-    except urllib.error.URLError as exc:
-        raise WindowError(f"окно не отвечает: {exc.reason}") from exc
+        conn.request("POST" if data is not None else "GET", parts.path, data,
+                     {"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise WindowError(f"окно отказало: HTTP {response.status}")
+        return json.loads(response.read().decode() or "null")
+    except (OSError, http.client.HTTPException) as exc:
+        raise WindowError(f"окно не отвечает: {exc}") from exc
     except json.JSONDecodeError as exc:
         raise WindowError("окно ответило не по-нашему") from exc
+    finally:
+        conn.close()
 
 
 def _root(url: str) -> str:
@@ -249,10 +266,17 @@ def call(name: str, tool: str, args: dict[str, Any] | None = None,
 BRIDGE_JS = """
 window.tgx = {
   tools: [],
+  toolsPending: false,
   registerTool(name, description, schema, handler) {
     this.tools.push({name, description, schema: schema || {}, handler});
-    push('/mcp/tools', this.tools.map(t => ({name: t.name, description: t.description,
-                                             schema: t.schema})));
+    if (!this.toolsPending) {
+      this.toolsPending = true;
+      queueMicrotask(() => {
+        this.toolsPending = false;
+        push('/mcp/tools', this.tools.map(t => ({name: t.name, description: t.description,
+                                                schema: t.schema})));
+      });
+    }
   },
   state: {},
   setState(patch) { Object.assign(this.state, patch); push('/mcp/state', this.state); },
@@ -263,8 +287,11 @@ function push(path, body) {
 }
 
 async function poll() {
-  let jobs = [];
-  try { jobs = await (await fetch('/mcp/pending')).json(); } catch (e) { return; }
+  // Idle polls return after 25 s on the host. Bound the wait for a lost
+  // response, including its body, without interrupting a running tool.
+  const response = await fetch('/mcp/pending', {signal: AbortSignal.timeout(40000)});
+  if (!response.ok) throw new Error(`pending: HTTP ${response.status}`);
+  const jobs = await response.json();
   for (const job of jobs) {
     let value;
     try {

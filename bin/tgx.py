@@ -286,18 +286,17 @@ def print_table(rows: list[dict[str, Any]], fields: list[str], title: str | None
     render.print_table(rows, fields, title)
 
 
-async def make_client() -> TelegramClient:
-    """Соединение с Telegram на этой сессии.
-
-    Файл сессии — база SQLite, и держать её открытой может кто-то ещё:
-    MCP-сервер живёт постоянно и берёт её первым. Тогда обычная команда падает
-    на «database is locked» — сообщение верное, но бесполезное: человек не знает
-    ни кто держит, ни что делать. Ждём немного и объясняем.
-    """
+async def make_client(*, receive_updates: bool = True) -> TelegramClient:
+    """Serialize connections using the same session for their entire lifetime."""
     api_id, api_hash = get_credentials()
     DATA.mkdir(parents=True, exist_ok=True)
     try:
-        client = TelegramClient(str(SESSION.with_suffix("")), api_id, api_hash)
+        from tgx_session import SessionClient
+        # Load the persisted update state. Otherwise Telethon 1.44 performs a fresh
+        # GetState/GetDifference login synchronization on every short CLI connection.
+        client = SessionClient(str(SESSION.with_suffix("")), api_id, api_hash,
+                               lock_path=str(SESSION) + ".lock", catch_up=True,
+                               receive_updates=receive_updates)
         await client.connect()
     except sqlite3.OperationalError as exc:
         if "locked" not in str(exc):
@@ -2811,7 +2810,7 @@ async def cmd_watch(args: argparse.Namespace) -> None:
 
 
 async def cmd_message_get(args: argparse.Namespace) -> None:
-    client = await make_client()
+    client = await make_client(receive_updates=False)
     try:
         await ensure_login(client)
         peer = await resolve_peer(client, args.peer)
@@ -2878,7 +2877,7 @@ async def cmd_message_click(args: argparse.Namespace) -> None:
 
 
 async def cmd_history(args: argparse.Namespace) -> None:
-    client = await make_client()
+    client = await make_client(receive_updates=False)
     try:
         await ensure_login(client)
         peer = await resolve_peer(client, args.peer)
@@ -3530,6 +3529,7 @@ async def cmd_ai(args: argparse.Namespace) -> None:
 async def _open_window(title: str, url: str, args: argparse.Namespace) -> dict[str, Any]:
     """Поднять окно вокруг уже полученного адреса приложения."""
     host = tgx_webapp.Host(title, url, phone=getattr(args, "phone", False),
+                           through=not getattr(args, "direct", False),
                            on_data=lambda body: render.note(f"приложение прислало: {body}"))
     where = host.start()
     if not getattr(args, "no_open", False):
@@ -3609,6 +3609,21 @@ async def cmd_inline(args: argparse.Namespace) -> None:
             address = answer.get("адрес")
             if not address:
                 raise SystemExit("сервер не дал адреса приложения")
+            if args.direct:
+                import tgx_direct
+
+                direct = tgx_direct.DirectWindow(str(args.bot), address)
+                where = direct.start()
+                render.emit({"окно": where, "приложение": args.bot,
+                             "как открыто": answer.get("как открыто"), "режим": "напрямую, без прокси",
+                             "закрыть": "Ctrl+C"})
+                try:
+                    direct.wait(args.seconds)
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    direct.close()
+                return
             host = tgx_webapp.Host(f"{args.bot}", address, phone=args.phone,
                                    on_data=lambda body: render.note(f"приложение прислало: {body}"))
             where = host.start()
@@ -5052,6 +5067,9 @@ def build_parser() -> argparse.ArgumentParser:
     i_pa.add_argument("--no-open", action="store_true")
     i_pa.add_argument("--phone", action="store_true",
                           help="представиться телефоном: касания и альбомный угол экрана")
+    i_pa.add_argument("--direct", action="store_true",
+                       help="не быть прокси: приложение грузится со своего домена, "
+                            "внутрь его страницы заглянуть нельзя")
 
     i_mb = il_sub.add_parser("menu-button",
                              help="нажать главную кнопку-меню бота (слева от поля ввода)")
@@ -5062,6 +5080,9 @@ def build_parser() -> argparse.ArgumentParser:
     i_mb.add_argument("--no-open", action="store_true")
     i_mb.add_argument("--phone", action="store_true",
                           help="представиться телефоном: касания и альбомный угол экрана")
+    i_mb.add_argument("--direct", action="store_true",
+                       help="не быть прокси: приложение грузится со своего домена, "
+                            "внутрь его страницы заглянуть нельзя")
 
     i_run = il_sub.add_parser("run", help="запустить мини-приложение бота в своём окне")
     i_run.add_argument("bot")
@@ -5074,6 +5095,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="представиться телефоном: касания и альбомный угол экрана")
     i_run.add_argument("--as", dest="as_", choices=list(tgx_inline.PLATFORMS),
                        help="какой платформой представиться приложению")
+    i_run.add_argument("--direct", action="store_true",
+                       help="не быть прокси: приложение грузится со своего домена, "
+                            "внутрь его страницы заглянуть нельзя")
 
     i_wa = il_sub.add_parser("web-app", help="подписанный адрес мини-приложения бота")
     i_wa.add_argument("bot")

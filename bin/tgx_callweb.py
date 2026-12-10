@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from tgx_control import WindowHandler as BaseHTTPRequestHandler, WindowServer as ThreadingHTTPServer
 from typing import Any, Callable
 
 # Цвета взяты из системы Altery: тёмный холст, приглушённая терракота.
@@ -178,7 +178,7 @@ class Dashboard:
         import tgx_windows
 
         self.thread.start()
-        tgx_windows.register(self.title, "звонок", self.url)
+        tgx_windows.register(self.title, "звонок", self.url, self.server.control_key)
         return self.url
 
     def stop(self) -> None:
