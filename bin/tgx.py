@@ -3690,6 +3690,22 @@ async def cmd_window(args: argparse.Namespace) -> None:
     command = args.windowcmd
     if command == "list":
         render.emit({"окна": tgx_windows.listing()})
+    elif command in ("native-nav", "native-surface"):
+        import shutil
+        import subprocess
+
+        swift = shutil.which("swift")
+        if sys.platform != "darwin" or not swift:
+            raise SystemExit("Требуются macOS и Swift (Command Line Tools)")
+        if command == "native-nav":
+            helper, argv = "tgx_native_nav.swift", [args.action, "press" if args.press else "probe"]
+        else:
+            helper, argv = "tgx_native_surface.swift", [args.action, *args.params]
+        probe = subprocess.run([swift, str(Path(__file__).with_name(helper)), args.name, *argv],
+                               capture_output=True, text=True)
+        if probe.returncode:
+            raise SystemExit(probe.stderr.strip() or "Accessibility недоступен")
+        render.emit(json.loads(probe.stdout))
     elif command == "read":
         render.emit(tgx_windows.snapshot(args.name or ""))
     elif command == "do":
@@ -5128,6 +5144,15 @@ def build_parser() -> argparse.ArgumentParser:
     wn.set_defaults(func=cmd_window)
 
     wn_sub.add_parser("list", help="какие окна открыты")
+    nav = wn_sub.add_parser("native-nav", help="найти помощь или возврат в мини-апп Telegram для macOS")
+    nav.add_argument("action", choices=["help", "back"])
+    nav.add_argument("--name", required=True, help="точный заголовок отдельного окна мини-апп")
+    nav.add_argument("--press", action="store_true", help="нажать только при единственном совпадении")
+    surface = wn_sub.add_parser("native-surface", help="нативное окно Telegram: карта, снимок или точка")
+    surface.add_argument("--name", required=True, help="точный заголовок окна")
+    surface.add_argument("action", choices=["map", "icons", "image", "point", "click"],
+                         help="icons: найти компактную графику по снимку без клика (не доказательство кнопки)")
+    surface.add_argument("params", nargs="*", help="image: файл PNG; point/click: X Y в точках от верхнего левого угла окна")
 
     w_rd = wn_sub.add_parser("read", help="что сейчас в окне и что в нём можно сделать")
     w_rd.add_argument("name", nargs="?", help="имя окна; без него — единственное")
