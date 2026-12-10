@@ -296,6 +296,23 @@ async def bots_regression() -> None:
         missing = str(exc)
     check("an unknown bot lists what is available", "one_bot" in missing and "two_bot" in missing)
 
+    # Bot API 10.5, setMySettings: уходит только сказанное, остальное не трогается
+    body = tgx_bots.settings_payload({"inline": True, "all_messages": False, "groups": None},
+                                     placeholder="", feedback=10, callback_mode="auto")
+    check("настройки бота: уходит только то, что меняли",
+          body == {"supports_inline_queries": True, "can_read_all_group_messages": False,
+                   "inline_query_placeholder": "", "inline_feedback_share_denominator": 10,
+                   "callback_query_mode": "auto"})
+    check("настройки бота: без ключей запрос пуст — только чтение",
+          tgx_bots.settings_payload({flag: None for flag in tgx_bots.SETTINGS}) == {})
+    refused = []
+    for bad in ({"feedback": 5}, {"callback_mode": "always"}):
+        try:
+            tgx_bots.settings_payload({}, **bad)
+        except tgx_bots.BotError:
+            refused.append(bad)
+    check("настройки бота: неверная доля и режим отвергаются до сети", len(refused) == 2)
+
 
 def rich_message_regression() -> None:
     """Rich messages (Bot API 10.1) go out over HTTP with a bot token, so the payload
@@ -1127,6 +1144,13 @@ def rich_blocks_regression() -> None:
     check("раскрывающаяся цитата — отдельный тип",
           R.quote("x", expandable=True)["type"] == "expandable_blockquote")
     check("обычная цитата осталась прежней", R.quote("x")["type"] == "blockquote")
+    # Bot API 10.5: у раскрывающейся цитаты блоки вместо строки — со строкой
+    # сервер её больше не примет
+    folded = R.quote("x", expandable=True)
+    check("раскрывающаяся цитата держит блоки, а не строку",
+          "text" not in folded and folded["blocks"] == [R.paragraph("x")])
+    check("в раскрывающуюся цитату можно положить любые блоки",
+          R.quote([R.divider()], expandable=True)["blocks"] == [R.divider()])
     check("плотная таблица помечается", R.table([["a"]], compact=True)["is_compact"] is True)
     check("у обычной таблицы флага нет", "is_compact" not in R.table([["a"]]))
     check("список раскладывается по пунктам",
@@ -4380,6 +4404,303 @@ def shadowed_method_regression() -> None:
     check("ни один класс в bin/*.py не объявляет метод дважды", not offenders)
 
 
+async def layer_233_regression() -> None:
+    """Слой 233 (Telethon 1.46) сменил два вызова так, что старый падает до сети.
+
+    `channels.toggleForum` получил обязательное `sidebar`, а вывод подарка берёт
+    временный пароль вместо проверки SRP. Обе ветки проверяются на установленном
+    слое — CI гоняет все, что разрешает requirements.txt, — а новые команды на
+    старом слое обязаны отказать словами, не дойдя до сети.
+    """
+    import inspect
+
+    from telethon.tl import functions, types
+
+    import tgx_bots
+    import tgx_contacts
+    import tgx_forum
+    import tgx_pay
+    import tgx_transcribe
+
+    new_layer = tgx_forum.sidebar_supported()
+    request = tgx_forum.toggle_forum_request(types.InputChannel(1, 2), True, tabs=True)
+    check("включение форума собирается на этом слое", bytes(request) != b"")
+    check("боковая панель уходит только туда, где она есть",
+          ("sidebar" in request.to_dict()) == new_layer)
+
+    sent: list = []
+
+    class Client:
+        """Отвечает ровно тем, чего ждёт вызов, и запоминает запросы."""
+
+        async def get_input_entity(self, peer):
+            return types.InputPeerChannel(1, 2)
+
+        async def get_entity(self, peer):
+            return types.Channel(id=1, title="x", photo=types.ChatPhotoEmpty(), date=None,
+                                 forum=True, **({"forum_sidebar": True} if new_layer else {}))
+
+        async def __call__(self, request):
+            sent.append(request)
+            name = type(request).__name__
+            if name == "GetPasswordRequest":
+                return types.account.Password(
+                    new_algo=types.PasswordKdfAlgoUnknown(),
+                    new_secure_algo=types.SecurePasswordKdfAlgoUnknown(),
+                    secure_random=b"", has_password=True)
+            if name == "GetTmpPasswordRequest":
+                return types.account.TmpPassword(tmp_password=b"tmp", valid_until=0)
+            if name == "GetStarGiftWithdrawalUrlRequest":
+                return types.payments.StarGiftWithdrawalUrl(url="https://fragment.com/x")
+            if name == "GetTranscriptionLangsRequest":
+                return ["ru", "en"]
+            if name == "GetCurrencyRatesRequest":
+                return types.payments.CurrencyRates(rates=[types.CurrencyRate("USD", 1.0)])
+            if name == "ExportNoPaidMessagesTokenRequest":
+                return types.ExportedNoPaidMessagesToken(token="t", url="https://t.me/x?t=t")
+            return True
+
+    async def run() -> None:
+        forum = tgx_forum.Forum(Client())
+        await forum.set_tabs("чат", True)
+        last = sent[-1].to_dict()
+        check("вкладки включаются", last["tabs"] is True and last["enabled"] is True)
+        if new_layer:
+            check("переключение вкладок не гасит боковую панель", last["sidebar"] is True)
+            await forum.set_sidebar("чат", False)
+            check("боковая панель выключается сама по себе",
+                  sent[-1].to_dict()["sidebar"] is False)
+        else:
+            refused = ""
+            try:
+                await forum.set_sidebar("чат", True)
+            except tgx_forum.ForumError as exc:
+                refused = str(exc)
+            check("на старом слое боковая панель отказывает словами", "1.46" in refused)
+
+        # Вывод подарка: пароль считает SRP, его здесь подменяем — проверяется
+        # только то, какой запрос уходит на каком слое.
+        from telethon import password as srp
+        real, srp.compute_check = srp.compute_check, lambda state, secret: types.InputCheckPasswordEmpty()
+        try:
+            got = await tgx_pay.Pay(Client()).gift_to_blockchain(5, "пароль")
+        finally:
+            srp.compute_check = real
+        check("ссылка на вывод подарка получена", got["ссылка"] == "https://fragment.com/x")
+        asked_tmp = any(type(r).__name__ == "GetTmpPasswordRequest" for r in sent)
+        fields = inspect.signature(functions.payments.GetStarGiftWithdrawalUrlRequest.__init__).parameters
+        check("временный пароль спрашивается там, где метод его ждёт",
+              asked_tmp == ("tmp_password" in fields))
+
+        calls = (("ещё один адрес бота", lambda: tgx_bots.Shop(Client()).add_username("bot", "@new"),
+                  tgx_bots.BotError, lambda r: r == {"адрес": "new", "добавлен": True}),
+                 ("снятие адреса бота", lambda: tgx_bots.Shop(Client()).remove_username("bot", "new"),
+                  tgx_bots.BotError, lambda r: r["убран"] is True),
+                 ("ссылка бесплатной переписки", lambda: tgx_contacts.More(Client()).free_chat_token(),
+                  tgx_contacts.ContactError, lambda r: r["ссылка"] == "https://t.me/x?t=t"),
+                 ("языки расшифровки", lambda: tgx_transcribe.Transcriber(Client()).languages(),
+                  tgx_transcribe.TranscribeError, lambda r: r["языки"] == ["ru", "en"]),
+                 ("курсы валют", lambda: tgx_pay.Pay(Client()).currency_rates(),
+                  tgx_pay.PayError, lambda r: r == [{"валюта": "USD", "курс": 1.0}]))
+        for what, call, error, good in calls:
+            before = len(sent)
+            try:
+                result = await call()
+            except error as exc:
+                check(f"{what}: на старом слое отказ словами и без сети",
+                      not new_layer and "1.46" in str(exc) and len(sent) == before)
+            else:
+                check(f"{what}: работает на слое 233", new_layer and good(result))
+
+    await run()
+
+
+async def wallet_and_callbacks_regression() -> None:
+    """Кошелёк TON (слой 233) и нажатия на кнопки со стороны бота (Bot API 10.5).
+
+    Сети здесь нет: клиент Telegram и Bot API подменены. Проверяется то, что
+    можно испортить молча, — суммы в нанотонах, адрес сообщения в трёх режимах
+    callback_query_mode, разбор ответа обработчика и границы кошелька: всё, что
+    требует ключа, обязано отказывать словами, а не собираться вслепую."""
+    import sys
+    import types as pytypes
+
+    from telethon.tl import functions
+
+    import tgx_callbacks as C
+    import tgx_pay
+    import tgx_transcribe
+    import tgx_wallet as W
+
+    layer233 = hasattr(functions, "wallet")
+
+    # ── суммы и проверки до сети ──
+    check("нанотоны читаются как TON без потери знаков",
+          W.ton(1_500_000_000) == "1.5 TON" and W.ton(1) == "0.000000001 TON" and W.ton(0) == "0 TON"
+          and W.ton(-2 * W.NANO) == "-2 TON")
+    refused = []
+    for bad in ({"provider": "", "crypto": "TON", "address": "x"},
+                {"provider": "p", "crypto": "TON", "address": "x", "base_amount": "5", "crypto_amount": "1"},
+                {"provider": "p", "crypto": "TON", "address": "x", "base_amount": "-5"}):
+        try:
+            W.onramp_payload(**bad)
+        except W.WalletError:
+            refused.append(bad)
+    check("покупка криптовалюты: пустое, двойная сумма и минус — до сети", len(refused) == 3)
+    check("покупка криптовалюты: тело запроса собирается",
+          W.onramp_payload("prov", "ton", "UQabc", base="usd", base_amount="50")
+          == {"provider": "prov", "crypto_currency": "TON", "address": "UQabc",
+              "base_currency": "USD", "base_amount": "50"})
+    try:
+        W.Wallet.needs_key()
+        said = ""
+    except W.WalletError as exc:
+        said = str(exc)
+    check("перевод и сид-фраза отказывают словами, а не собираются вслепую",
+          "ключ" in said and "приложении Telegram" in said)
+
+    tx = pytypes.SimpleNamespace(id="t1", amount=2 * W.NANO, fee=5_000_000, date=None, incoming=False,
+                                 failed=True, gasless=False, key_change=False, comment="за кофе",
+                                 comment_encrypted=None, nft=None,
+                                 peer=type("WalletTransactionPeerAddress", (), {"address": "UQx", "domain": "shop.ton"})())
+    row = W.transaction(tx)
+    check("операция кошелька: знак, комиссия, получатель и отметка о сбое",
+          row["сумма"] == "−2 TON" and row["комиссия"] == "0.005 TON"
+          and row["с кем"] == "shop.ton" and "не прошла" in row["отметки"])
+
+    class FakeClient:
+        def __init__(self, reply: Any) -> None:
+            self.reply, self.sent = reply, []
+
+        async def __call__(self, request: Any) -> Any:
+            self.sent.append(request)
+            return self.reply
+
+    if layer233:
+        empty = type("WalletStateEmpty", (), {"creating": False})()
+        check("кошелька нет — так и сказано", await W.Wallet(FakeClient(empty)).state() == {"кошелёк": "не создан"})
+        full = type("WalletState", (), {"address": "UQme", "balance": 3 * W.NANO, "backup_enabled": True,
+                                        "can_export_phrase": False})()
+        check("кошелёк: адрес и баланс в TON", (await W.Wallet(FakeClient(full)).state())["баланс"] == "3 TON")
+        fake = FakeClient(True)
+        await W.Wallet(fake).decline(7, 9, "app-1")
+        check("запрос приложения отклоняется флагом declined, без подписи",
+              fake.sent[0].declined is True and fake.sent[0].challenge_answer is None)
+    else:
+        try:
+            await W.Wallet(FakeClient(None)).state()
+            gate = ""
+        except W.WalletError as exc:
+            gate = str(exc)
+        check("кошелёк на старом Telethon — отказ с версией", "1.46" in gate)
+
+    # ── подарки ──
+    check("подарок адресуется номером сообщения или слагом",
+          type(tgx_pay.Pay._gift_ref("42")).__name__ == "InputSavedStarGiftUser"
+          and tgx_pay.Pay._gift_ref("https://t.me/nft/Cap-7").slug == "Cap-7")
+
+    # ── расшифровка файла ──
+    try:
+        await tgx_transcribe.Transcriber(FakeClient(None)).transcribe_file(str(OUT / "нет-такого.ogg"))
+        said = ""
+    except tgx_transcribe.TranscribeError as exc:
+        said = str(exc)
+    check("расшифровка файла: нет файла или старый Telethon — словами",
+          ("нет" in said) if layer233 else ("1.46" in said))
+
+    # ── нажатия: три режима адресации ──
+    chat_msg = {"update_id": 1, "callback_query": {
+        "id": "q1", "from": {"id": 5, "username": "ann"}, "data": "vote:yes", "chat_instance": "ci",
+        "message": {"message_id": 77, "date": 1700000000, "chat": {"id": -100}, "text": "Голосуем?"}}}
+    gone_msg = {"update_id": 2, "callback_query": {
+        "id": "q2", "from": {"id": 5}, "data": "vote:no",
+        "message": {"message_id": 78, "date": 0, "chat": {"id": -100}}}}
+    inline_msg = {"update_id": 3, "callback_query": {
+        "id": "q3", "from": {"id": 6, "first_name": "Bo"}, "data": "vote:yes", "inline_message_id": "AbC"}}
+    check("нажатие в чате: адрес — чат и номер",
+          C.target(chat_msg["callback_query"]) == {"chat_id": -100, "message_id": 77}
+          and C.normalize(chat_msg)["сообщение"] == "доступно")
+    check("нажатие в режиме inline/auto: адрес — inline_message_id",
+          C.target(inline_msg["callback_query"]) == {"inline_message_id": "AbC"}
+          and C.normalize(inline_msg)["сообщение"] == "инлайн")
+    try:
+        C.target(gone_msg["callback_query"])
+        hint = ""
+    except C.CallbackError as exc:
+        hint = str(exc)
+    check("недоступное сообщение не правится и подсказывает --callback-mode auto",
+          "--callback-mode auto" in hint and C.normalize(gone_msg)["сообщение"] == "недоступно")
+    check("не нажатие — не запись", C.normalize({"update_id": 4, "message": {}}) is None)
+
+    method, body = C.edit_payload({"inline_message_id": "AbC"}, text="Принято", buttons="")
+    check("правка по inline_message_id: текст и снятые кнопки",
+          method == "editMessageText" and body["inline_message_id"] == "AbC"
+          and body["reply_markup"] == {"inline_keyboard": []} and "chat_id" not in body)
+    method, body = C.edit_payload({"chat_id": 1, "message_id": 2}, buttons="Ещё=cb:more")
+    check("только кнопки — свой метод",
+          method == "editMessageReplyMarkup" and body["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "more")
+    for bad in (lambda: C.answer_payload("q", text="x" * 201), lambda: C.answer_payload(""),
+                lambda: C.address(chat=1, message_id=2, inline_message_id="A"), lambda: C.address()):
+        try:
+            bad()
+            ok = False
+        except C.CallbackError:
+            ok = True
+        if not ok:
+            break
+    check("ответ и адрес правки проверяются до сети", ok)
+
+    # обработчик — настоящий подпроцесс
+    py = [sys.executable, "-c"]
+    reply = C.run_handler(py + ["import json,sys; d=json.load(sys.stdin); "
+                                "print(json.dumps({'answer': 'ok ' + d['data'], 'edit': {'text': 'готово'}}))"],
+                          C.normalize(inline_msg))
+    check("обработчик получает нажатие и отвечает JSON-ом",
+          reply == {"answer": "ok vote:yes", "edit": {"text": "готово"}})
+    check("строка из обработчика — всплывающий ответ",
+          C.run_handler(py + ["import os; print('ты нажал', os.environ['TGX_CALLBACK_DATA'])"],
+                        C.normalize(chat_msg)) == {"answer": "ты нажал vote:yes"})
+    check("упавший обработчик не оставляет часики крутиться",
+          C.run_handler(py + ["raise SystemExit(3)"], {"id": "q"})["answer"] == "")
+    check("зависший обработчик обрывается",
+          "не уложился" in C.run_handler(py + ["import time; time.sleep(5)"], {"id": "q"}, timeout=0.5)["ошибка"])
+
+    # serve целиком: подменённый Bot API, три нажатия, одно с чужим префиксом
+    calls: list[tuple[str, dict[str, Any]]] = []
+    real_call = C.call
+
+    def fake_call(token: str, method: str, payload: dict[str, Any] | None = None) -> Any:
+        calls.append((method, payload or {}))
+        return True
+
+    class FakeUpdates:
+        committed = False
+
+        def stream(self, until: Any = None, limit: int = 0) -> Any:
+            yield chat_msg
+            yield {"update_id": 9, "callback_query": {"id": "q9", "from": {"id": 1}, "data": "other:1",
+                                                      "message": {"message_id": 1, "date": 1, "chat": {"id": 1}}}}
+            yield inline_msg
+
+        def commit(self) -> None:
+            FakeUpdates.committed = True
+
+    C.call = fake_call
+    try:
+        out: list[dict[str, Any]] = []
+        handled = C.serve("T", "handler", data_prefix="vote:", emit=out.append, updates=FakeUpdates(),
+                          runner=lambda argv, press: {"answer": "есть", "edit": {"text": "учтено"}})
+    finally:
+        C.call = real_call
+    edits = [p for m, p in calls if m == "editMessageText"]
+    answers = [p["callback_query_id"] for m, p in calls if m == "answerCallbackQuery"]
+    check("обработчик: два своих нажатия, чужое — пустым ответом", handled == 2 and answers == ["q1", "q9", "q3"])
+    check("правка уходит по адресу из нажатия — и чатом, и inline",
+          edits == [{"chat_id": -100, "message_id": 77, "text": "учтено"},
+                    {"inline_message_id": "AbC", "text": "учтено"}])
+    check("полученное подтверждается, чтобы не прийти снова", FakeUpdates.committed)
+
+
 def button_layer_regression() -> None:
     """Кнопки читаются и собираются одинаково на слоях TL 227 и 229.
 
@@ -4438,6 +4759,110 @@ def button_layer_regression() -> None:
     check("классы кнопок упоминает только tgx_buttons", not strays)
 
 
+async def tl_compat_regression() -> None:
+    """Слой 234 руками, пока Telethon не дошёл. Номер конструктора, ошибившийся
+    на один бит, сервер примет за чужой вызов — поэтому номера сверяются с
+    текстом схемы тем же правилом, каким их считает генератор Telethon."""
+    import re
+    import zlib
+
+    from telethon.extensions import BinaryReader
+    from telethon.tl import functions, types
+    from telethon.tl.alltlobjects import LAYER, tlobjects
+
+    import tgx_ai
+    import tgx_bots
+    import tgx_forum
+    import tgx_tl_compat as C
+
+    def infer_id(line: str) -> int:
+        rep = (line.replace(":bytes ", ":string ").replace("?bytes ", "?string ")
+               .replace("<", " ").replace(">", "").replace("{", "").replace("}", ""))
+        return zlib.crc32(re.sub(r" \w+:flags\d*\.\d+\?true", "", rep).encode())
+
+    for cls, line in C.SCHEMA.items():
+        check(f"{cls.__name__[1:]}: номер совпадает со схемой",
+              cls.CONSTRUCTOR_ID == infer_id(line))
+        result = line.rsplit("= ", 1)[1]
+        check(f"{cls.__name__[1:]}: тип результата совпадает",
+              cls.SUBCLASS_OF_ID == zlib.crc32(result.encode()))
+
+    check("ручные классы — только пока Telethon ниже 234", C.HANDWRITTEN == (LAYER < 234))
+    check("классы Telethon не подменены",
+          tlobjects.get(0x3BA47BFF) is not C._GetForumTopicsRequest
+          and (not C.HANDWRITTEN or C.GetForumTopicsRequest is C._GetForumTopicsRequest))
+
+    peer = types.InputPeerChannel(channel_id=5, access_hash=7)
+    user = types.InputUser(user_id=9, access_hash=11)
+    tone = types.InputAiComposeToneDefault(tone="zen")
+    samples = (
+        C._InviteUsersToBotRequest(bot=user, users=[user, types.InputUserSelf()]),
+        C._InputAiComposeStyle(proofread=True, tone=tone, to_lang="en"),
+        C._SetChatStyleRequest(peer=peer, style=C._InputAiComposeStyle(emojify=True)),
+        C._SetChatStyleRequest(peer=peer),
+        C._GetForumTopicsRequest(peer=peer, offset_date=None, offset_id=0, offset_topic=0,
+                                 limit=50, q="релиз", icon_emoji_id=123, closed=False),
+        C._GetForumTopicsRequest(peer=peer, offset_date=None, offset_id=3, offset_topic=4,
+                                 limit=10, closed=True),
+    )
+    for obj in samples:
+        raw = bytes(obj)
+        reader = BinaryReader(raw)
+        reader.read_int()
+        back = type(obj).from_reader(reader)
+        check(f"{type(obj).__name__[1:]} читается обратно тем же",
+              type(back) is type(obj) and bytes(back) == raw)
+
+    # closed=False — это «только открытые», а не «фильтра нет»: флаг ставится.
+    open_only = bytes(samples[4])
+    check("«только открытые» уходит флагом и boolFalse",
+          open_only[4:8] == (1 | 2 | 4).to_bytes(4, "little") and b"7\x97y\xbc" in open_only)
+
+    sent = []
+
+    class Server:
+        async def get_input_entity(self, peer):
+            return peer
+
+        async def __call__(self, request):
+            sent.append(request)
+            return types.messages.ForumTopics(count=0, topics=[], messages=[], chats=[],
+                                              users=[], pts=0) \
+                if "ForumTopics" in type(request).__name__ else True
+
+    forum = tgx_forum.Forum(Server())
+    await forum.topics(peer)
+    check("без фильтра темы идут обычным вызовом Telethon",
+          type(sent[-1]) is functions.messages.GetForumTopicsRequest)
+    await forum.topics(peer, closed=True)
+    check("фильтр закрытых уходит вызовом слоя 234",
+          sent[-1].CONSTRUCTOR_ID == 0xC68C219A and sent[-1].closed is True)
+
+    style = tgx_ai.ChatStyle(Server())
+    refused = False
+    try:
+        await style.set(peer)
+    except tgx_ai.AIError:
+        refused = True
+    check("стиль чата без единого указания отвергается", refused)
+    done = await style.set(peer, tone="viking", to_lang="de")
+    check("стиль чата уходит с тоном и языком",
+          sent[-1].style.to_lang == "de" and type(sent[-1].style.tone).__name__
+          == "InputAiComposeToneDefault" and done["стиль"]["тон"] == "viking")
+    done = await style.set(peer, clear=True)
+    check("--clear снимает стиль пустым полем", sent[-1].style is None and done["стиль"] == "снят")
+
+    refused = False
+    try:
+        await tgx_bots.Direct(Server()).invite(user, [])
+    except tgx_bots.BotError:
+        refused = True
+    check("позвать в бота никого — отказ", refused)
+    out = await tgx_bots.Direct(Server()).invite("@somebot", ["@a", "@b"])
+    check("приглашение в бота уходит одним вызовом на всех",
+          sent[-1].CONSTRUCTOR_ID == 0x1DB7EFFB and len(sent[-1].users) == 2 and out["ok"])
+
+
 async def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     scratch_regression()
@@ -4449,6 +4874,7 @@ async def main() -> int:
     await business_regression()
     appearance_regression()
     await forum_regression()
+    await tl_compat_regression()
     await transcribe_regression()
     await guard_regression()
     await contacts_regression()
@@ -4517,6 +4943,8 @@ async def main() -> int:
     media_probe_regression()
     shadowed_method_regression()
     button_layer_regression()
+    await wallet_and_callbacks_regression()
+    await layer_233_regression()
     # drive the UI under the same task factory the real terminal driver installs
     asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
     home = fresh(OUT / "tui-home")

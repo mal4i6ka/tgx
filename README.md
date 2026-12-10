@@ -129,6 +129,8 @@ tgx todo-add @chat 4321 "ретро"
 
 ```bash
 tgx transcribe status                    # доступна ли и сколько бесплатных осталось
+tgx transcribe langs [ЧАТ]               # на каких языках расшифровывает (слой 233)
+tgx transcribe file заметка.ogg          # свой файл, никуда не отправляя (слой 233)
 tgx transcribe get @чат 295429           # голосовое или кружок → текст
 tgx transcribe rate @чат 295429 3874… good
 ```
@@ -368,6 +370,7 @@ App Store и Play Market (нужен чек от магазина, с насто
 ```bash
 tgx pay balance                 # баланс звёзд
 tgx pay balance --ton           # он же в TON
+tgx pay rates                   # курсы валют по версии Telegram (слой 233)
 tgx pay history --outbound      # история операций
 tgx pay receipt @чат 123        # чек по оплаченному сообщению
 tgx pay show "https://t.me/$…"  # что просит счёт — без оплаты
@@ -456,7 +459,14 @@ tgx pay validate-info ССЫЛКА --name … # проверить данные 
 
 За воротами: `craft`, `offer`, `answer-offer`, `connect-referral`,
 `revoke-referral`, `delete-collection`, `fulfil-subscription`,
-`gift-to-blockchain`, `pay-card`.
+`gift-to-blockchain`, `gift-withdraw`, `gift-delete`, `pay-card`.
+
+**Подарки и блокчейн (слой 233).** `gift-withdraw ID` выводит подарок NFT-ом в
+свой кошелёк TON (пароль — скрытым вводом, `--keep` оставляет его на виду в
+профиле); `gift-delete ID` удаляет насовсем. Обратный путь — `gift-deposit СЛАГ
+КОМУ`: tgx выдаёт адрес, сумму и полезную нагрузку перевода, а подписывает и
+отправляет его кошелёк, где лежит NFT. `gift-display СЛАГ [КАНАЛ]` показывает в
+профиле подарок, который лежит во внешнем кошельке.
 
 **Оплата картой — без ввода карты.** Telegram хранит способ оплаты у себя;
 `tgx pay pay-card` берёт временный пароль в обмен на пароль от аккаунта (по SRP)
@@ -659,7 +669,9 @@ tgx guard journal
 
 ```bash
 tgx forum on @группа --tabs on      # включить форум (только владелец)
+tgx forum sidebar @группа on        # темы боковой панелью (слой 233, Telethon 1.46)
 tgx forum topics @группа            # список; --search ищет по названию
+tgx forum topics @группа --closed   # только закрытые (--open — открытые, --icon ID — с иконкой)
 tgx forum icons                     # иконки, доступные без Premium
 tgx forum create @группа "Релизы" --color зелёный
 tgx forum create @группа "Идеи" --emoji 5312536423851630001
@@ -967,6 +979,7 @@ tgx bot mine                              # ваши боты, одним выз
 tgx bot commands tgx_ops_bot              # команды глазами пользователя
 tgx bot menu-get tgx_ops_bot              # какая сейчас кнопка-меню
 tgx bot previews tgx_ops_bot              # картинки до запуска
+tgx bot invite tgx_ops_bot @аня @борис    # позвать людей в бота (слой 234)
 tgx bot group-rights tgx_ops_bot --pin --delete
 tgx bot create "Имя" myhelperbot --manager tgx_ops_bot   # если право выдано
 ```
@@ -1059,6 +1072,8 @@ tgx ai tone-example viking
 tgx ai tone-new "Сухо" "Пиши коротко и без прилагательных" --credit
 tgx ai tone-save чужой-тон
 tgx ai tone-delete мой-тон --confirm-to @me      # исчезнет у всех, кто поставил
+tgx ai chat-style @чат --tone zen --to en        # стиль правки для чата (слой 234)
+tgx ai chat-style @чат --clear
 ```
 
 ## Пересказ и перевод
@@ -1911,7 +1926,18 @@ tgx bot similar мойбот
 tgx bot referrals мойбот 150      # партнёрам 15%
 tgx bot can-write мойбот
 tgx bot free-name новыйбот
+tgx bot free-name второйадрес --additional   # как ещё один адрес живого бота (слой 233)
+tgx bot username-add мойбот второйадрес      # дать боту ещё один адрес (слой 233)
+tgx bot username-remove мойбот второйадрес   # и убрать его
+tgx bot settings мойбот           # настройки бота, как их видит Bot API
+tgx bot settings мойбот --inline on --placeholder "Найти…" --all-messages off
 ```
+
+`tgx bot settings` — Bot API 10.5 (`setMySettings`): инлайн-режим, режим
+приватности, группы, темы в личке и боковая панель, нажатия под недоступным
+сообщением — то, что раньше менялось только диалогом с BotFather, по одной
+настройке за разговор. Меняется только названное, без ключей команда лишь
+показывает текущее. Нужен токен бота в реестре (`tgx bot token`).
 
 Доля партнёра считается **в тысячных**, а не в процентах: `150` — это 15%.
 Легко перепутать и отдать вдесятеро больше, поэтому `tgx` печатает результат
@@ -1920,6 +1946,66 @@ tgx bot free-name новыйбот
 Превью принимают только публичный адрес — локальный файл сначала надо куда-то
 выложить. Ссылаться на превью можно лишь тем же медиа, каким его положили:
 отдельного идентификатора у них нет.
+
+## Кошелёк TON
+
+```bash
+tgx wallet state                        # адрес, баланс, резервная копия
+tgx wallet transactions --limit 50      # операции; --inbound / --outbound
+tgx wallet tx ID…                        # по id; --hash — по хешу сообщения
+tgx wallet nfts                         # NFT, включая подарки Telegram
+tgx wallet addresses @кто-то            # куда переводить человеку
+tgx wallet gasless                      # переводы с комиссией в самом токене
+tgx wallet legacy                       # остался ли баланс в старом @wallet
+tgx wallet toncenter getAddressBalance address=UQ…   # чтение из блокчейна
+tgx wallet sessions                     # приложения TonConnect
+tgx wallet pending                      # чего они ждут
+tgx wallet disconnect СЕССИЯ            # отключить приложение
+tgx wallet decline СЕССИЯ ЗАПРОС ID     # отклонить запрос приложения
+tgx wallet onramp providers TON         # купить криптовалюту
+tgx wallet onramp check ПРОВАЙДЕР TON USD
+tgx wallet onramp quote ПРОВАЙДЕР TON USD --amount 50
+tgx wallet onramp buy ПРОВАЙДЕР TON USD --amount 50   # страница оплаты
+```
+
+Кошелёк в Telegram самохранимый: ключ у владельца, сервер видит только адрес и
+публичный ключ. Поэтому граница проходит по ключу. Всё, что читается, и всё, что
+не двигает деньги, — здесь: отключить приложение, отклонить его запрос, открыть
+страницу покупки (платите вы сами, на странице провайдера). **Перевод, выгрузка
+сид-фразы, резервная копия и замена кошелька** (`tgx wallet send` и т. п.)
+отказывают словами: `wallet.sendTransfer` принимает уже подписанное сообщение
+блокчейна, Telegram не описал эти методы, и собрать подпись вслепую — значит
+рискнуть деньгами без возможности проверить. Это делается в приложении.
+
+Суммы в TON показываются точно, до нанотона: в блокчейне каждая единица на счету.
+
+## Нажатия на кнопки — со стороны бота
+
+```bash
+tgx bot updates мойбот --wait 60        # кто что нажал и где сообщение
+tgx bot answer мойбот ID --text "Принято"           # --alert — окном
+tgx bot edit мойбот -1001234 77 --text "Готово" --buttons ""
+tgx bot edit мойбот --inline AbC… --text "Готово"   # по inline_message_id
+tgx bot serve мойбот ./on_press.py --prefix vote:   # обработчик на каждое нажатие
+tgx bot updates мойбот --drop-webhook  # если нажатия уходят в вебхук
+```
+
+Пока бот не ответил на нажатие, у человека крутятся часики, — поэтому `serve`
+отвечает всегда: тем, что вернул обработчик, или пустым, если тот упал, молчит
+или не уложился в 10 секунд. Обработчик получает нажатие JSON-ом в stdin и в
+переменных `TGX_CALLBACK_*`, а возвращает строку (всплывающий ответ) или JSON
+`{"answer", "alert", "url", "edit": {"text", "buttons"}}`.
+
+**Где сообщение, решает `callback_query_mode`** (`tgx bot settings --callback-mode`,
+Bot API 10.5). В `default` нажатие несёт чат и номер, а недоступное сообщение —
+заглушкой, которую не поправить; в `auto` недоступное приходит
+`inline_message_id`; в `inline` — всегда он. Править по `inline_message_id` —
+это другие параметры тех же методов, и `serve` с `edit` берут адрес из самого
+нажатия, так что обработчику об этом думать не нужно. Подтверждения `--confirm-to`
+работают при любом режиме: карточку бот правит по номеру, который знает сам.
+
+Нажатия идут через `getUpdates`: получатель у бота один, и обработчик с другим
+`--prefix` пустым ответом гасит чужие нажатия, а не оставляет их висеть.
 
 ## Что отдают только внутри выгрузки
 
@@ -1940,6 +2026,9 @@ tgx contacts forget-saved   # заставить забыть
 tgx contacts add-phone "+79261234567:Иван:Петров"
 tgx contacts statuses          # кто когда был в сети, одним запросом
 tgx contacts invite-token      # ссылка «добавь меня» без раскрытия номера
+tgx contacts free-chat-token   # ссылка, по которой вам пишут без платы (слой 233);
+                               # --revoke гасит прежнюю, --temporary — со сроком
+tgx contacts free-chat-use @кто ССЫЛКА   # принять чужую такую ссылку
 tgx contacts nearby 55.75 37.61            # только смотрим
 tgx contacts nearby 55.75 37.61 --show-me 60   # и показываем себя на час
 tgx contacts forget-top @кто-то   # убрать из «часто пишете»

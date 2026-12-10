@@ -25,6 +25,10 @@ TOKEN_RE = re.compile(r"\b(\d{6,12}:[A-Za-z0-9_-]{30,})\b")
 TROUBLE = ("sorry", "invalid", "taken", "too many", "error", "can't", "cannot")
 
 
+NEEDS_233 = ("это появилось в слое 233 — нужен Telethon 1.46: "
+             ".venv/bin/pip install -U -r requirements.txt")
+
+
 class BotError(RuntimeError):
     """Something BotFather refused, with its own wording kept intact."""
 
@@ -53,6 +57,81 @@ class Bot:
         data = asdict(self)
         data["token"] = self.token if reveal else mask(self.token)
         return data
+
+
+# ── настройки бота через Bot API 10.5 ─────────────────────────────────────────
+# Раньше всё это менялось только диалогом с BotFather — по одной настройке за
+# разговор. `setMySettings` меняет сразу несколько, а несказанное оставляет как
+# есть. Флаг CLI → поле Bot API и как его назвать человеку.
+SETTINGS: dict[str, tuple[str, str]] = {
+    "inline": ("supports_inline_queries", "инлайн-режим"),
+    "inline_location": ("needs_inline_query_location", "спрашивать место в инлайне"),
+    "groups": ("can_join_groups", "можно добавить в группу"),
+    "all_messages": ("can_read_all_group_messages", "видит все сообщения группы"),
+    "business": ("can_connect_to_business", "подключается к аккаунтам"),
+    "manage_bots": ("can_manage_bots", "заводит управляемых ботов"),
+    "guest": ("supports_guest_queries", "гостевые запросы"),
+    "join_requests": ("supports_join_request_queries", "разбирает заявки на вступление"),
+    "topics": ("has_topics_enabled", "темы в личке"),
+    "user_topics": ("allows_users_to_create_topics", "темы заводят собеседники"),
+    "topic_sidebar": ("has_topic_sidebar", "темы боковой панелью"),
+    "bots_talk": ("can_communicate_with_bots", "говорит с другими ботами"),
+}
+CALLBACK_MODES = ("default", "auto", "inline")
+FEEDBACK_SHARES = (0, 1, 10, 100, 1000)
+READ_BACK = {field: label for field, label in SETTINGS.values()} | {
+    "inline_query_placeholder": "подсказка в инлайне",
+    "active_usernames": "адреса",
+    "has_main_web_app": "главное мини-приложение",
+}
+
+
+def settings_payload(flags: dict[str, bool | None], *, placeholder: str | None = None,
+                     feedback: int | None = None, callback_mode: str | None = None) -> dict[str, Any]:
+    """Тело `setMySettings`: только то, что попросили поменять.
+
+    Проверяется до сети — Bot API на неверное значение отвечает скупо.
+    """
+    payload: dict[str, Any] = {}
+    for flag, value in flags.items():
+        if flag not in SETTINGS:
+            raise BotError(f"настройки «{flag}» нет; есть: {', '.join(sorted(SETTINGS))}")
+        if value is not None:
+            payload[SETTINGS[flag][0]] = bool(value)
+    if placeholder is not None:
+        payload["inline_query_placeholder"] = placeholder      # пустая строка — вернуть обычную
+    if feedback is not None:
+        if feedback not in FEEDBACK_SHARES:
+            raise BotError("доля выбранных инлайн-результатов — 1, 10, 100 или 1000; 0 — не присылать")
+        payload["inline_feedback_share_denominator"] = feedback
+    if callback_mode is not None:
+        if callback_mode not in CALLBACK_MODES:
+            raise BotError(f"режим нажатий — один из: {', '.join(CALLBACK_MODES)}")
+        payload["callback_query_mode"] = callback_mode
+    return payload
+
+
+def apply_settings(token: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Поменять настройки (если есть что) и прочитать, что получилось."""
+    import tgx_net
+
+    base = f"https://api.telegram.org/bot{token}"
+    try:
+        if payload:
+            answer = tgx_net.post_json(f"{base}/setMySettings", payload, "Bot API")
+            if not answer.get("ok"):
+                raise BotError(f"Bot API отказал: {answer.get('description', 'без объяснений')}")
+        me = tgx_net.post_json(f"{base}/getMe", {}, "Bot API")
+    except tgx_net.NetError as exc:
+        raise BotError(str(exc)) from exc
+    if not me.get("ok"):
+        raise BotError(f"Bot API отказал: {me.get('description', 'без объяснений')}")
+    info = me.get("result") or {}
+    shown = {"бот": info.get("username")}
+    shown.update({label: info[field] for field, label in READ_BACK.items() if field in info})
+    if payload:
+        shown["изменено"] = len(payload)
+    return shown
 
 
 class Registry:
@@ -446,6 +525,23 @@ class Direct:
                  "вид": type(getattr(m, "media", None)).__name__.replace("MessageMedia", "")}
                 for m in (result or [])]
 
+    async def invite(self, bot: Any, users: Sequence[Any]) -> dict[str, Any]:
+        """Позвать людей в бота (слой 234). Из вашего аккаунта.
+
+        Каждый получит в чате с ботом отметку «вас пригласил такой-то», а у
+        бота в настройках чата появится, кто его позвал. Так делают официальные
+        клиенты; Telethon до слоя 234 ещё не дошёл, поэтому вызов из
+        `tgx_tl_compat`.
+        """
+        import tgx_tl_compat
+
+        if not users:
+            raise BotError("кого звать? перечислите хотя бы одного человека")
+        entity = await self.client.get_input_entity(bot)
+        people = [await self.client.get_input_entity(u) for u in users]
+        ok = await self._call(tgx_tl_compat.InviteUsersToBotRequest(bot=entity, users=people))
+        return {"бот": str(bot), "позваны": [str(u) for u in users], "ok": bool(ok)}
+
     # --- ниже то, что требует сессии самого бота ---
 
     async def token(self, bot: Any, *, revoke: bool = False) -> str:
@@ -758,12 +854,19 @@ class Shop:
         return [{"бот": getattr(u, "username", None), "имя": getattr(u, "first_name", None)}
                 for u in getattr(result, "users", None) or []]
 
-    async def free_name(self, username: str) -> dict[str, Any]:
+    async def free_name(self, username: str, *, additional: bool = False) -> dict[str, Any]:
+        """Свободен ли адрес. `additional` — как ещё один адрес уже живого бота."""
+        import inspect
         from telethon.tl import functions
 
+        fields: dict[str, Any] = {"username": username.lstrip("@")}
+        if additional:
+            if "additional" not in inspect.signature(
+                    functions.bots.CheckUsernameRequest.__init__).parameters:
+                raise BotError(NEEDS_233)
+            fields["additional"] = True
         try:
-            free = await self._call(functions.bots.CheckUsernameRequest(
-                username=username.lstrip("@")))
+            free = await self._call(functions.bots.CheckUsernameRequest(**fields))
         except BotError as exc:
             return {"адрес": username, "свободен": False, "почему": str(exc)}
         return {"адрес": username.lstrip("@"), "свободен": bool(free)}
@@ -775,6 +878,28 @@ class Shop:
         await self._call(functions.bots.ToggleUsernameRequest(
             bot=await self._bot(bot), username=name.lstrip("@"), active=on))
         return {"адрес": name.lstrip("@"), "включён": on}
+
+    async def add_username(self, bot: Any, name: str) -> dict[str, Any]:
+        """Дать боту ещё один адрес (слой 233). Проверка — `free-name --additional`."""
+        from telethon.tl import functions
+
+        try:
+            make = functions.bots.AddUsernameRequest
+        except AttributeError:
+            raise BotError(NEEDS_233) from None
+        ok = await self._call(make(bot=await self._bot(bot), username=name.lstrip("@")))
+        return {"адрес": name.lstrip("@"), "добавлен": bool(ok)}
+
+    async def remove_username(self, bot: Any, name: str) -> dict[str, Any]:
+        """Убрать дополнительный адрес бота (слой 233). Основной так не снять."""
+        from telethon.tl import functions
+
+        try:
+            make = functions.bots.RemoveUsernameRequest
+        except AttributeError:
+            raise BotError(NEEDS_233) from None
+        ok = await self._call(make(bot=await self._bot(bot), username=name.lstrip("@")))
+        return {"адрес": name.lstrip("@"), "убран": bool(ok)}
 
     async def order_usernames(self, bot: Any, names: list[str]) -> dict[str, Any]:
         from telethon.tl import functions
