@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://telegram.org/js/telegram-web-app.js; style-src 'unsafe-inline'; connect-src https://api.coingecko.com; base-uri 'none'; form-action 'none'">
+<title>Счёт в Stars</title>
+<script>
+// A reply-keyboard launch can have empty initData. Capture our fragment before the SDK reads it.
+const launch = (() => {
+  const raw = location.hash.slice(1).split('&');
+  const own = new URLSearchParams(location.hash.slice(1));
+  const mode = new URLSearchParams(location.search).get('tool') ?? own.get('tool');
+  const keep = raw.filter(x => !/^(peer|tool)=/.test(x));
+  if (keep.length !== raw.length) history.replaceState(null, '', location.pathname + location.search + (keep.length ? '#' + keep.join('&') : ''));
+  return {convert: mode === 'convert', peer: own.get('peer') || ''};
+})();
+</script>
+<script src="https://telegram.org/js/telegram-web-app.js" defer></script>
+<style>
+:root { color-scheme: light; --paper:var(--tg-theme-bg-color,#fafaf9); --ink:var(--tg-theme-text-color,#242522); --muted:var(--tg-theme-subtitle-text-color,#585b55); --line:var(--tg-theme-section-separator-color,#ccccca); --action:var(--tg-theme-button-color,#286053); --on-action:var(--tg-theme-button-text-color,#fafaf9); --error:var(--tg-theme-destructive-text-color,#a3332d); }
+@media(prefers-color-scheme:dark){ :root:not([data-theme=light]) {color-scheme:dark; --paper:var(--tg-theme-bg-color,#232522); --ink:var(--tg-theme-text-color,#eeefeb); --muted:var(--tg-theme-subtitle-text-color,#b6bab2); --line:var(--tg-theme-section-separator-color,#53574f); --action:var(--tg-theme-button-color,#abd5c6); --on-action:var(--tg-theme-button-text-color,#152d24); --error:var(--tg-theme-destructive-text-color,#ffb2a8);} }
+:root[data-theme=dark] { color-scheme:dark; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--paper); color:var(--ink); font:1rem/1.45 -apple-system,system-ui,sans-serif; }
+main { max-width:34rem; margin:auto; padding:24px max(20px,env(safe-area-inset-right)) max(28px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left)); }
+h1,h2,p,dl { margin:0; }
+h1 {font-size:1.7rem; line-height:1.2; letter-spacing:-.035em;} h2 {font-size:1.17rem; letter-spacing:-.015em;}
+header { padding-bottom:18px; border-bottom:1px solid var(--line); }
+section { margin-top:20px; } section + section { margin-top:24px; }
+.help,.notice,dt {color:var(--muted);font-size:.9rem;} .help { margin-top:5px; } .notice {margin:12px 0 0;}
+label { display:block; font-size:.94rem; font-weight:550; margin-top:14px; }
+input,select,button {font:inherit;} input,select {width:100%; min-width:0; color:var(--ink); background:var(--paper); border:1px solid var(--line); border-radius:7px; padding:10px 12px; min-height:46px; margin-top:5px;}
+input::placeholder {color:var(--muted);opacity:.82;} :focus-visible {outline:2px solid var(--action);outline-offset:2px;}
+.row {display:grid;grid-template-columns:minmax(0,1fr) minmax(6rem,.52fr);gap:12px;}
+.actions { display:grid; gap:8px; margin-top:22px; } button { min-height:46px; padding:10px 14px; border-radius:8px; cursor:pointer; font-weight:600; line-height:1.3; }
+.primary { border:1px solid transparent; background:var(--action);color:var(--on-action); } .secondary { background:transparent;color:var(--ink);border:1px solid var(--line); }
+button:disabled {opacity:.52; cursor:default;} button:enabled:hover {filter:brightness(.95);} button:enabled:active {filter:brightness(.87);}
+dl { margin-top:10px; } dl div {display:grid;grid-template-columns:6.75rem minmax(0,1fr);gap:12px;padding:7px 0;} dd {margin:0;font-weight:550;overflow-wrap:anywhere;}
+.quote {border-top:1px solid var(--line); padding-top:14px;margin-top:14px;} .quote strong {display:block;font-size:1.3rem;overflow-wrap:anywhere;font-variant-numeric:tabular-nums;}
+.status:not(:empty) {margin-top:14px;color:var(--error);} [hidden] {display:none!important;}
+@media (max-width:300px) {main{padding-inline:12px;} dl div{grid-template-columns:1fr;gap:0;} }
+</style>
+</head>
+<body>
+<main>
+  <header><h1 id="heading">Счёт в Stars</h1><p class="help" id="subtitle">Черновик для подтверждения в личном чате с ботом.</p></header>
+  <noscript>Для расчёта и передачи черновика нужен JavaScript.</noscript>
+  <p class="notice" id="outside" hidden>Отправка недоступна. Откройте форму кнопкой в личном чате с ботом. Здесь можно только проверить расчёт.</p>
+  <form id="editor" autocomplete="off">
+    <section id="orderFields" aria-labelledby="orderHeading">
+      <h2 id="orderHeading">Заказ</h2>
+      <label for="peer">Telegram ID клиента</label><input id="peer" inputmode="numeric" maxlength="16" placeholder="Числовой ID" required>
+      <label for="evidence">Основание заказа</label><input id="evidence" placeholder="Номер или ссылка на подтверждённый заказ" required>
+      <label for="title">Название для клиента</label><input id="title" placeholder="Что оплачивает клиент" required>
+    </section>
+    <section aria-labelledby="amountHeading">
+      <h2 id="amountHeading">Стоимость</h2>
+      <div class="row">
+        <div><label for="amount">Сумма</label><input id="amount" inputmode="decimal" maxlength="80" placeholder="0,00" required></div>
+        <div><label for="src">Валюта</label><select id="src" required></select></div>
+      </div>
+      <p id="fixed" class="help">Валютой счёта будут Telegram Stars (XTR).</p>
+      <div id="targetField" hidden><label for="dst">Перевести в</label><select id="dst"></select></div>
+    </section>
+    <div class="actions"><button type="submit" class="primary" id="reviewButton">Проверить черновик</button></div>
+  </form>
+  <section id="review" aria-labelledby="reviewHeading" hidden>
+    <h2 id="reviewHeading" tabindex="-1">Проверка черновика</h2>
+    <dl id="summary">
+      <div><dt>Клиент</dt><dd id="rPeer"></dd></div>
+      <div><dt>Основание</dt><dd id="rEvidence"></dd></div>
+      <div><dt>Название</dt><dd id="rTitle"></dd></div>
+      <div><dt>Стоимость</dt><dd id="rAmount"></dd></div>
+    </dl>
+    <div class="quote"><strong id="estimate"></strong><p class="help" id="rateTime"></p><p class="help" id="basis"></p></div>
+    <p class="notice" id="handoff">Бот пересчитает сумму. Клиент получит счёт только после отдельного подтверждения в чате.</p>
+    <div class="actions" id="invoiceActions"><button id="send" type="button" class="primary" disabled>Передать на подтверждение в бот</button><button id="edit" type="button" class="secondary">Вернуться к заказу</button></div>
+  </section>
+  <p class="status" id="status" role="status" aria-live="polite"></p>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const fiat = ['USD','EUR','RUB','ILS','GBP'];
+const coins = {USDT:'tether', GRAM:'the-open-network', BTC:'bitcoin', ETH:'ethereum'};
+const codes = [...fiat,...Object.keys(coins),'XTR'];
+const isCalculator = launch.convert;
+const form = $('editor');
+for (const code of codes) { $('src').add(new Option(code,code)); $('dst').add(new Option(code,code)); }
+$('src').value = 'RUB'; $('dst').value = 'XTR';
+const validPeer = s => /^[1-9]\d{0,15}$/.test(s) && BigInt(s) < 2n**52n;
+if (isCalculator) {
+  document.title = $('heading').textContent = 'Пересчёт валют';
+  $('subtitle').textContent = 'Оценка по текущему курсу, без создания счёта.';
+  $('amountHeading').textContent = 'Исходная сумма';
+  for (const id of ['orderFields','fixed','summary','handoff','invoiceActions']) $(id).hidden = true;
+  for (const id of ['peer','title','evidence']) $(id).disabled = true;
+  $('targetField').hidden = false; $('reviewButton').textContent = 'Рассчитать'; $('reviewHeading').textContent = 'Результат';
+} else if (validPeer(launch.peer)) { $('peer').value = launch.peer; }
+
+let app, canSend = false;
+window.addEventListener('DOMContentLoaded', () => {
+  app = window.Telegram?.WebApp;
+  // The public SDK also exports sendData in a regular browser; that alone is not a Telegram launch.
+  canSend = !!(app?.platform && app.platform !== 'unknown' && typeof app.sendData === 'function' &&
+    (window.TelegramWebviewProxy?.postEvent || window.external?.notify || window.parent !== window));
+  if (app) {
+    const theme = () => { document.documentElement.dataset.theme = app.colorScheme; };
+    theme(); app.onEvent('themeChanged',theme); app.ready();
+  }
+  $('outside').hidden = isCalculator || canSend;
+});
+
+// Exact decimal ratios avoid rounding an exact multiple of 0.013 up by an extra Star.
+function ratio(s) {
+  const [mantissa, exponent='0'] = String(s).toLowerCase().split('e');
+  const [whole, frac=''] = mantissa.split('.');
+  const power = Number(exponent) - frac.length;
+  const n = BigInt(whole+frac);
+  return power >= 0 ? [n*10n**BigInt(power),1n] : [n,10n**BigInt(-power)];
+}
+function rounded(n,d,code) {
+  const places = code === 'XTR' ? 0 : fiat.includes(code) ? 2 : 8;
+  const scaled = n*10n**BigInt(places), q = scaled/d, r = scaled%d;
+  const up = code === 'XTR' ? r > 0n : 2n*r > d || (2n*r === d && q%2n === 1n);
+  const digits = String(q + BigInt(up)).padStart(places+1,'0');
+  return places ? digits.slice(0,-places)+'.'+digits.slice(-places) : digits;
+}
+function invalid(id,message) { const el = $(id); el.setCustomValidity(message); el.reportValidity(); return null; }
+function inputs() {
+  if (!form.reportValidity()) return null;
+  const peer = $('peer').value.trim(), title = $('title').value.trim(), evidence = $('evidence').value.trim();
+  if (!isCalculator) {
+    if (!validPeer(peer)) return invalid('peer','Введите положительный числовой Telegram ID клиента.');
+    if (!title || [...title].length > 32) return invalid('title','Введите название длиной от 1 до 32 символов.');
+    if (!evidence || [...evidence].length > 128) return invalid('evidence','Укажите подтверждённый заказ, от 1 до 128 символов.');
+  }
+  const entered = $('amount').value.trim().replace(',','.');
+  if (!/^\d+(\.\d+)?$/.test(entered)) return invalid('amount','Введите положительную сумму цифрами, например 125,50.');
+  const [n,d] = ratio(entered);
+  if (n*10n**18n < d || n > d*10n**18n) return invalid('amount','Введите сумму от 0,000000000000000001 до 1 000 000 000 000 000 000.');
+  const src = $('src').value, dst = isCalculator ? $('dst').value : 'XTR';
+  if (src === 'XTR' && n%d !== 0n) return invalid('amount','Количество Stars должно быть целым.');
+  const amount = entered.replace(/^0+(?=\d)/,'').replace(/(\.\d*?)0+$/,'$1').replace(/\.$/,'');
+  return {peer,title,amount,src,dst,evidence};
+}
+
+const rateCache = new Map(); // Market metadata only; never persisted. Check provider timestamps, not retrieval time.
+const fresh = (stamp,now) => Number.isSafeInteger(stamp) && stamp*1000 >= now-3600000 && stamp*1000 <= now+60000;
+async function market(src,dst,signal) {
+  const needed = new Set([src,dst]);
+  const pairs = new Map();
+  function need(id,currency) { if (!pairs.has(id)) pairs.set(id,new Set()); pairs.get(id).add(currency); }
+  if (src !== dst) for (const c of needed) {
+    if (coins[c]) need(coins[c],'usd');
+    else if (fiat.includes(c) && c !== 'USD') { need('tether','usd'); need('tether',c.toLowerCase()); }
+  }
+  const names = [...pairs.keys()];
+  if (!names.length) return new Map();
+  const now = Date.now();
+  const missing = names.filter(id => {
+    const old = rateCache.get(id);
+    return !(old && fresh(old.last_updated_at,now) && [...pairs.get(id)].every(c => old[c] > 0));
+  });
+  if (missing.length) {
+    const currencies = [...new Set(missing.flatMap(id => [...pairs.get(id)]))];
+    const query = new URLSearchParams({ids:missing.join(','),vs_currencies:currencies.join(','),include_last_updated_at:'true'});
+    // Only public asset identifiers and currency codes leave the page. Never transmit the amount or order fields.
+    const response = await fetch('https://api.coingecko.com/api/v3/simple/price?'+query,{signal,credentials:'omit',referrerPolicy:'no-referrer',cache:'no-store'});
+    if (!response.ok) throw Error('market');
+    const data = await response.json();
+    for (const id of missing) {
+      const row = data[id];
+      if (!row || !fresh(row.last_updated_at,Date.now()) || ![...pairs.get(id)].every(c => Number.isFinite(row[c]) && row[c] > 0)) throw Error('market');
+      rateCache.set(id,row);
+    }
+  }
+  const result = new Map(names.map(id => [id,rateCache.get(id)]));
+  if ([...result.values()].some(row => !fresh(row.last_updated_at,Date.now()))) throw Error('market');
+  return result;
+}
+function toUSD(c,rows) {
+  if (c === 'USD') return [1n,1n];
+  if (c === 'XTR') return [13n,1000n];
+  if (coins[c]) return ratio(rows.get(coins[c]).usd);
+  const usdt = rows.get('tether');
+  const [u,v] = ratio(usdt.usd), [f,g] = ratio(usdt[c.toLowerCase()]);
+  return [u*g,v*f];
+}
+function quote(data,rows) {
+  let [n,d] = ratio(data.amount);
+  if (data.src !== data.dst) {
+    const [a,b] = toUSD(data.src,rows), [c,e] = toUSD(data.dst,rows);
+    n *= a*e; d *= b*c;
+  }
+  return rounded(n,d,data.dst);
+}
+const clock = new Intl.DateTimeFormat('ru-RU',{dateStyle:'short',timeStyle:'medium',timeZone:'UTC'});
+const buttonLabel = $('reviewButton').textContent;
+let generation = 0, request, expiryTimer, reviewed, expires = Infinity;
+function reset() {
+  generation++; request?.abort(); request = null; clearTimeout(expiryTimer); expires = Infinity; reviewed = null;
+  $('send').disabled = true; $('review').hidden = true; form.hidden = false;
+  $('reviewButton').disabled = false; $('reviewButton').textContent = buttonLabel; $('status').textContent = '';
+}
+for (const event of ['input','change']) form.addEventListener(event,e => {
+  e.target.setCustomValidity?.(''); $('amount').setCustomValidity(''); reset();
+});
+function expire() {
+  if (Date.now() >= expires) { reset(); $('status').textContent = 'Срок действия курса истёк. Запустите расчёт ещё раз.'; }
+}
+document.addEventListener('visibilitychange',expire);
+form.addEventListener('submit',async e => {
+  e.preventDefault(); reset();
+  const data = inputs(); if (!data) return;
+  const gen = generation, ctrl = new AbortController(); request = ctrl;
+  $('reviewButton').disabled = true; $('reviewButton').textContent = 'Расчёт…';
+  const timer = setTimeout(() => ctrl.abort(),7000);
+  let rows;
+  try { rows = await market(data.src,data.dst,ctrl.signal); }
+  catch { /* Offline, CORS, stale data or rate limit: no price is better than an invented price. */ }
+  finally { clearTimeout(timer); }
+  if (gen !== generation) return;
+  request = null; $('reviewButton').disabled = false; $('reviewButton').textContent = buttonLabel;
+  const stamp = Date.now();
+  let withinLimit = true;
+  if (rows) {
+    const value = quote(data,rows);
+    withinLimit = isCalculator || (BigInt(value) >= 1n && BigInt(value) <= 10000n);
+    $('estimate').textContent = value.replace('.',',')+' '+data.dst;
+    if (rows.size) {
+      const stamps = [...rows].map(([id,row]) => id+': '+clock.format(row.last_updated_at*1000)+' UTC');
+      $('rateTime').textContent = 'Курс CoinGecko · '+stamps.join('; ');
+      expires = Math.min(...[...rows.values()].map(row => row.last_updated_at*1000+3600000));
+      expiryTimer = setTimeout(expire,Math.max(0,expires-Date.now()+1));
+    } else {
+      $('rateTime').textContent = 'Без рыночного курса. Время расчёта: '+clock.format(stamp)+' UTC.';
+    }
+  } else {
+    $('estimate').textContent = 'Нет свежего курса';
+    $('rateTime').textContent = isCalculator ? 'Не удалось получить котировку CoinGecko за последний час. Попробуйте рассчитать ещё раз.' : 'Оценка недоступна. Можно передать исходную сумму в бот, чтобы он получил курс и показал расчёт.';
+  }
+  $('basis').textContent = [data.src,data.dst].includes('XTR') ? '0,013 USD за 1 XTR: оценка вознаграждения разработчика, не цена покупки Stars.' : '';
+  if (!isCalculator) {
+    $('rPeer').textContent = data.peer; $('rTitle').textContent = data.title; $('rEvidence').textContent = data.evidence;
+    $('rAmount').textContent = data.amount.replace('.',',')+' '+data.src;
+    if (withinLimit) { reviewed = {...data}; $('send').disabled = !canSend; }
+    else $('status').textContent = 'Допустимый счёт: от 1 до 10 000 Stars. Измените исходную сумму.';
+    form.hidden = true;
+  }
+  $('review').hidden = false; $('reviewHeading').focus();
+});
+$('edit').addEventListener('click',() => { reset(); $('amount').focus(); });
+$('send').addEventListener('click',() => {
+  expire();
+  if (isCalculator || !reviewed || !canSend || $('send').disabled) return;
+  // No browser quote, actor identity or supplied Stars count is part of the wire format.
+  const current = inputs();
+  if (!current || Object.keys(reviewed).some(k => current[k] !== reviewed[k])) { reset(); return; }
+  $('send').disabled = true;
+  const {peer,title,amount,src,dst,evidence} = reviewed;
+  reviewed = null; clearTimeout(expiryTimer); expires = Infinity;
+  try {
+    const nonce = crypto.randomUUID();
+    app.sendData(JSON.stringify({v:1,peer,title,amount,src,dst,evidence,nonce}));
+    $('edit').disabled = true; $('status').textContent = 'Проверьте итоговый расчёт в чате с ботом.';
+  } catch {
+    $('status').textContent = 'Не удалось завершить передачу. Проверьте чат с ботом перед повторной попыткой.';
+  }
+});
+</script>
+</body>
+</html>
