@@ -68,7 +68,7 @@ import tgx_triage
 import tgx_stickers
 import tgx_stories
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 BASE = Path(os.environ.get("TGX_HOME", Path.home() / "telegram-cli-tools"))
 DATA = BASE / "data"
@@ -2806,7 +2806,12 @@ def msg_with_buttons_to_obj(msg: Any) -> dict[str, Any]:
 
 async def cmd_watch(args: argparse.Namespace) -> None:
     import tgx_watch
-    await tgx_watch.watch(args, DATA, make_client, resolve_peer, PeerError)
+    await tgx_watch.watch(args, DATA, lambda: make_client(receive_updates=False), resolve_peer, PeerError)
+
+
+async def cmd_concierge(args: argparse.Namespace) -> None:
+    from tgx_concierge import command
+    await command(args, DATA, make_client, Path(__file__).resolve())
 
 
 async def cmd_message_get(args: argparse.Namespace) -> None:
@@ -8004,11 +8009,15 @@ def build_parser() -> argparse.ArgumentParser:
     ts.set_defaults(func=cmd_tl_schema)
 
     watch = sub.add_parser("watch", help="следить за входящими выбранных чатов (JSONL, с продолжением)")
-    watch.add_argument("peers", nargs="+", metavar="PEER")
+    watch.add_argument("peers", nargs="*", default=[], metavar="PEER")
+    watch.add_argument("--new-dialogs", action="store_true", help="дополнительно следить за новыми входящими личными диалогами, кроме ботов")
     watch.add_argument("--interval", type=int, default=120, metavar="SEC", help="пауза между обходами, по умолчанию 120 с")
     watch.add_argument("--once", action="store_true", help="один обход и выход")
     watch.add_argument("--text", action="store_true", help="включить текст входящих в stdout")
     watch.set_defaults(func=cmd_watch)
+
+    from tgx_concierge import register as register_concierge
+    register_concierge(sub, cmd_concierge)
 
     mg = sub.add_parser("message-get", help="get messages with inline/reply button metadata")
     mg.add_argument("peer", help="@username, phone, id, or part of dialog title")

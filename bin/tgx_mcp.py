@@ -60,7 +60,7 @@ DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorl
 
 server = MCPServer(
     name="tgx",
-    version="1.1.0",
+    version=tgx.VERSION,
     instructions=(
         "Telegram account access through the user's own tgx client.\n"
         "Read tools (list_chats, read_chat, search_messages, read_comments, list_folders,\n"
@@ -1035,11 +1035,21 @@ _cli_lock = asyncio.Lock()
 
 async def _run_cli(path: tuple[str, ...], picks: dict[str, Any], values: dict[str, Any]) -> Any:
     """Выполнить команду tgx от лица агента, в этом же процессе."""
-    if path[:1] not in _READING:
+    if ALLOWED_PEERS and (path[:1] == ("concierge",) or (path == ("watch",) and values.get("new_dialogs"))):
+        raise TgxError("Режим TGX_MCP_PEERS не разрешает команды мониторинга всего аккаунта")
+    if path == ("watch",) and not values.get("once"):
+        raise TgxError("Для MCP используйте watch с once; фоновый монитор запускается из терминала")
+    if path[:1] not in _READING and path not in _CONCIERGE_READ:
         _check_writes()
+    if path[:1] == ("concierge",) and path[-1] not in ("init", "add"):
+        # These local operations do not need the MCP Telegram session.
+        try:
+            return await tgx_autotools.execute(tgx.build_parser, path, picks, values)
+        except SystemExit as exc:
+            raise TgxError(str(exc)) from exc
     shared = _SharedClient((await backend()).client)
 
-    async def _shared() -> Any:
+    async def _shared(*, receive_updates: bool = True) -> Any:
         return shared
 
     async def _logged_in(_client: Any) -> None:
@@ -1052,7 +1062,7 @@ async def _run_cli(path: tuple[str, ...], picks: dict[str, Any], values: dict[st
         tgx.make_client, tgx.ensure_login = _shared, _logged_in
         try:
             return await tgx_autotools.execute(tgx.build_parser, path, picks, values)
-        except Exception as exc:
+        except (SystemExit, Exception) as exc:
             raise TgxError(f"tgx {' '.join(path)}: {exc}") from exc
         finally:
             tgx.make_client, tgx.ensure_login = make_client, ensure_login
@@ -1062,6 +1072,7 @@ async def _run_cli(path: tuple[str, ...], picks: dict[str, Any], values: dict[st
 _READING = {("me",), ("dialogs",), ("folders",), ("history",), ("search",), ("topics",),
             ("pinned",), ("channel-info",), ("channel-participants",), ("admin-log",),
             ("message-get",), ("invite-list",), ("tl-schema",), ("format",)}
+_CONCIERGE_READ = {("concierge", leaf) for leaf in ("status", "log", "profiles", "review", "preview")}
 
 
 def _register_cli_tools() -> int:
@@ -1070,7 +1081,8 @@ def _register_cli_tools() -> int:
     tgx.SESSION = SESSION
     registered = 0
     for tool in tgx_autotools.build(tgx.build_parser, _run_cli):
-        server.tool(annotations=WRITE, description=tool["description"],
+        annotation = READ if tool["path"] in _CONCIERGE_READ else WRITE
+        server.tool(annotations=annotation, description=tool["description"],
                     name=tool["name"])(tool["function"])
         registered += 1
     return registered

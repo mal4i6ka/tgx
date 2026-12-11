@@ -19,7 +19,7 @@ import json
 from typing import Any, Callable, Iterator
 
 # Диалог с пользователем или бесконечный цикл — инструментом быть не может.
-SKIP = {("ui",), ("auth",), ("banner",), ("tl-schema",)}
+SKIP = {("ui",), ("auth",), ("banner",), ("tl-schema",), ("concierge", "run")}
 
 # Аргументы, которые в MCP не имеют смысла: вывод и так разбирается машиной.
 DROP = {"jsonl", "json"}
@@ -55,9 +55,12 @@ def tool_name(path: tuple[str, ...]) -> str:
 
 def annotation(action: argparse.Action) -> tuple[str, Any]:
     """Тип аргумента для схемы инструмента и значение по умолчанию."""
+    if isinstance(action, argparse.BooleanOptionalAction):
+        return "bool", action.default
     if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
         return "bool", bool(action.default)
-    inner = {int: "int", float: "float"}.get(action.type, "str")
+    value_type = getattr(action.type, '__annotations__', {}).get('return', action.type)
+    inner = {int: "int", float: "float"}.get(value_type, "str")
     if action.nargs in {"+", "*"} or isinstance(action, argparse._AppendAction):
         return f"list[{inner}]", None
     return inner, action.default
@@ -111,7 +114,7 @@ def build(parser_factory: Callable[[], argparse.ArgumentParser],
                 required.append(f"{name}: {kind}")
             else:
                 optional.append(f"{name}: {kind} | None = {default!r}"
-                                if kind not in {"bool"} else f"{name}: bool = {default!r}")
+                                if kind != "bool" or default is None else f"{name}: bool = {default!r}")
 
         name = tool_name(path)
         signature = ", ".join(required + optional)

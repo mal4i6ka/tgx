@@ -11,3 +11,5 @@ __pycache__/
 .DS_Store
 .claude/
 tmp_*.py
+# CocoIndex Code (ccc)
+/.cocoindex_code/

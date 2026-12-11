@@ -1,0 +1,175 @@
+"""Opt-in Telegram freelance inbox. Operator facts are private to TGX_HOME."""
+import argparse
+from contextlib import closing, contextmanager
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+
+from telethon import types
+import tgx_render as render
+from tgx_concierge_policy import KINDS, decide
+
+FACTS = ('location', 'niche', 'workflow', 'portfolio', 'format')
+
+
+def positive(arg: str) -> int:
+    n = int(arg)
+    if n < 1:
+        raise argparse.ArgumentTypeError('ожидается положительное число')
+    return n
+
+
+def register(sub, handler):
+    p = sub.add_parser('concierge', help='автоответы по заказам в личке (только после настройки)')
+    p.set_defaults(func=handler)
+    parts = p.add_subparsers(dest='operation', required=True)
+    init = parts.add_parser('init', help='привязать настройки к текущему аккаунту; отправка выключена')
+    cfg = parts.add_parser('configure', help='изменить свои ответы и режим обнаружения; затем перезапустить службу')
+    for target in (init, cfg):
+        for key in FACTS:
+            target.add_argument('--'+key, help='свой ответ: '+key)
+        for key in ('discover','model'):
+            target.add_argument('--'+key, action=argparse.BooleanOptionalAction, default=None)
+        target.add_argument('--interval', type=positive, metavar='SEC')
+    add = parts.add_parser('add', help='разрешить ответы только на будущие сообщения этого пользователя')
+    add.add_argument('peer',help='точный @username или положительный user ID')
+    add.add_argument('--kind',choices=sorted(KINDS-{'new_job'}))
+    for key in ('case','price','format'):
+        add.add_argument('--'+key)
+    rm=parts.add_parser('remove',help='исключить диалог из автоматических ответов');rm.add_argument('peer_id',type=positive)
+    parts.add_parser('profiles',help='настроенные собеседники и площадки')
+    run=parts.add_parser('run',help='дежурить в терминале; новые подходящие входящие получают реальные ответы');run.add_argument('--once',action='store_true');run.add_argument('--interval',type=positive)
+    preview=parts.add_parser('preview',help='проверить решение по тексту без Telegram и отправки');preview.add_argument('peer_id',type=positive);preview.add_argument('text')
+    for key, desc in [('status','состояние процесса и последний успешный обход'),('start','включить отдельное дежурство launchd на macOS'),('stop','выключить службу launchd')]:parts.add_parser(key,help=desc)
+    for key,desc in [('review','решения, которые требуют разбора'),('log','последние решения без текста переписки')]:
+        pp=parts.add_parser(key,help=desc);pp.add_argument('--limit',type=positive,default=20)
+
+
+def read(path):
+    try:
+        value=json.loads(path.read_text())
+    except FileNotFoundError:
+        raise SystemExit('Нет настроек дежурства: сначала tgx concierge init') from None
+    if not isinstance(value,dict):raise ValueError(f'{path.name}: ожидается JSON-объект')
+    return value
+
+
+def settings(path):
+    cfg = read(path)
+    if type(cfg.get('account')) is not int or cfg['account'] < 1:
+        raise ValueError('config.json: нужен положительный account')
+    for field in ('model', 'discover'):
+        if type(cfg.get(field)) is not bool:
+            raise ValueError(f'config.json: {field} должен быть true или false')
+    if type(cfg.get('interval',75)) is not int or cfg.get('interval',75)<1:
+        raise ValueError('config.json: interval должен быть положительным')
+    if not isinstance(cfg.get('defaults'),dict) or not isinstance(cfg.get('campaigns'),list):
+        raise ValueError('config.json: нужны defaults (объект) и campaigns (массив)')
+    for c in cfg['campaigns']:
+        if not isinstance(c,dict) or not isinstance(c.get('name'),str) or not c['name'].strip() or c.get('kind')!='campaign':
+            raise ValueError('config.json: у кампании нужны name и kind=campaign')
+    return cfg
+
+
+def save(path, obj):
+    with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=path.parent,delete=False) as f:
+        try:
+            json.dump(obj,f,ensure_ascii=False,indent=2);f.write('\n');f.flush();os.fsync(f.fileno());f.close();os.replace(f.name,path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+@contextmanager
+def edit_lock(root):
+    import fcntl
+    root.mkdir(parents=True,mode=0o700,exist_ok=True)
+    with os.fdopen(os.open(root/'config.lock',os.O_RDWR|os.O_CREAT,0o600),'r+') as f:
+        fcntl.flock(f,fcntl.LOCK_EX);yield
+
+
+def options(cfg,args):
+    cfg['defaults'].update({k:getattr(args,k) for k in FACTS if getattr(args,k) is not None})
+    for k in ('discover','model','interval'):
+        if getattr(args,k) is not None:cfg[k]=getattr(args,k)
+    return cfg
+
+
+def audit(root,operation,limit=20):
+    path=root/'jobs.sqlite'
+    if not path.exists():return {} if operation=='status' else []
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+        db.row_factory=sqlite3.Row
+        if operation=='status':
+            return {'last_ok':dict(db.execute('select key,value from settings')).get('last_ok'),
+                    'pending':db.execute("select count(*) from reply_outbox where status in ('pending','accepted')").fetchone()[0],
+                    'closed':db.execute('select count(*) from closed').fetchone()[0]}
+        where="WHERE d.state='review'" if operation=='review' else ''
+        return [dict(r) for r in db.execute(f'''SELECT d.peer,d.mid,d.state,d.reason,d.at,o.verified_mid FROM decisions d
+               LEFT JOIN reply_outbox o ON o.peer=d.peer AND o.mid=d.mid {where} ORDER BY d.at DESC,d.mid DESC LIMIT ?''',(limit,))]
+
+
+async def command(args,data,make_client,entry):
+    from tgx_concierge_service import manage
+    root=(data/'job-concierge').resolve(); conf=root/'config.json'; peers=root/'profiles.json'; op=args.operation
+    try:
+        for key in ('interval','limit','peer_id'):
+            n=getattr(args,key,None)
+            if n is not None and (type(n) is not int or n<1):raise ValueError(f'{key}: нужно положительное целое число')
+        if op=='stop':result=manage('stop',root,entry)
+        elif op=='status':result={'configured':conf.is_file(),'profiles':len(read(peers)) if peers.exists() else 0,**audit(root,op),'service':manage('status',root,entry)}
+        elif op in ('log','review'):result=audit(root,op,args.limit)
+        elif op=='init':
+            if conf.exists():raise ValueError('Дежурство уже настроено; используйте configure')
+            c=await make_client(receive_updates=False)
+            try:me=await c.get_me()
+            finally:await c.disconnect()
+            if not me or me.bot:raise ValueError('Нужна авторизованная пользовательская сессия')
+            with edit_lock(root):
+                if any(x.exists() for x in (conf,peers,root/'jobs.sqlite')):raise ValueError('Каталог не пуст: не заменяю существующую привязку')
+                from tgx_concierge_worker import check_owner, database
+                with closing(database(root/'jobs.sqlite')) as db:
+                    check_owner(db,me.id,verified=True)
+                cfg=options({'account':me.id,'discover':False,'model':False,'interval':75,'campaigns':[],'defaults':{}},args);save(peers,{});save(conf,cfg)
+            result={'configured':True,'account':me.id,'sending':False}
+        else:
+            cfg=settings(conf)
+            if op=='configure':
+                with edit_lock(root):cfg=options(read(conf),args);save(conf,cfg)
+                result={'config':str(conf),'restart_required':True}
+            elif op=='add':
+                if not (args.peer.startswith('@') or args.peer.isdecimal()):raise ValueError('Укажите точный @username или user ID')
+                c=await make_client(receive_updates=False)
+                try:
+                    me=await c.get_me()
+                    if not me or me.id!=cfg['account']:raise ValueError('Telegram-аккаунт не совпадает с настройками')
+                    u=await c.get_entity(types.PeerUser(int(args.peer)) if args.peer.isdecimal() else args.peer)
+                    if not isinstance(u,types.User) or u.bot or u.deleted or u.is_self or u.id==777000 or u.support or u.scam or u.fake:raise ValueError('Нужен личный диалог с человеком')
+                    last=await c.get_messages(u,limit=1)
+                finally:await c.disconnect()
+                with edit_lock(root):
+                    items=read(peers);key=str(u.id);profile=items.setdefault(key,{'floor':last[0].id if last else 0,'kind':'generic'})
+                    profile.update({k:getattr(args,k) for k in ('kind','price','case','format') if getattr(args,k) is not None});profile['name']=u.username or '';save(peers,items)
+                result={'peer':u.id,'kind':profile['kind'],'floor':profile['floor']}
+            elif op=='remove':
+                from tgx_concierge_worker import check_owner, database
+                with edit_lock(root):
+                    items=read(peers)
+                    with closing(database(root/'jobs.sqlite')) as db,db:
+                        check_owner(db,cfg['account'])
+                        db.execute('insert or ignore into closed values(?)',(args.peer_id,))
+                    items.pop(str(args.peer_id),None);save(peers,items)
+                result={'blocked_peer':args.peer_id}
+            elif op=='profiles':result=read(peers)
+            elif op=='preview':
+                profile=read(peers).get(str(args.peer_id))
+                if not profile:raise ValueError('Нет настроенного профиля с этим ID')
+                state,value=decide({**cfg['defaults'],**profile,'model':cfg['model']},[dict(id=1,text=args.text,out=False,media=False)])
+                result={'action':state,'reply' if state=='send' else 'reason':value,'sent':False}
+            elif op=='start':result=manage('start',root,entry)
+            else:
+                from tgx_concierge_worker import run
+                await run(root,cfg,make_client,once=args.once,interval=args.interval or cfg.get('interval',75));return
+        render.emit(result)
+    except (ValueError,KeyError,RuntimeError,sqlite3.Error,OSError) as e:raise SystemExit(str(e)) from None

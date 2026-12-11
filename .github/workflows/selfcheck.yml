@@ -66,6 +66,9 @@ jobs:
       - name: Монитор входящих без сети
         run: .venv/bin/python -m unittest discover -s bin -p test_watch.py
 
+      - name: Дежурство по заказам без сети
+        run: .venv/bin/python -m unittest discover -s bin -p 'test_concierge*.py'
+
       - name: Диагностика каналов без сети
         run: .venv/bin/python -m unittest discover -s bin -p test_channel_info.py
 
