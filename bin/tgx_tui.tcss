@@ -130,6 +130,7 @@ Bubble {
 
 Bubble > Static {
     width: auto;
+    max-width: 100%;
     height: auto;
 }
 

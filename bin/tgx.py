@@ -68,7 +68,7 @@ import tgx_triage
 import tgx_stickers
 import tgx_stories
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 BASE = Path(os.environ.get("TGX_HOME", Path.home() / "telegram-cli-tools"))
 DATA = BASE / "data"
@@ -7097,6 +7097,8 @@ def build_parser() -> argparse.ArgumentParser:
                          formatter_class=argparse.RawDescriptionHelpFormatter)
     pay_sub = pay.add_subparsers(dest="paycmd", required=True)
     pay.set_defaults(func=cmd_pay)
+    import tgx_quote
+    tgx_quote.register(pay_sub)
 
     pay_sub.add_parser("rates", help="курсы валют по версии Telegram (слой 233)")
     y_bal = pay_sub.add_parser("balance", help="баланс звёзд или TON")
@@ -8016,6 +8018,8 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--text", action="store_true", help="включить текст входящих в stdout")
     watch.set_defaults(func=cmd_watch)
 
+    from tgx_agent import register as register_agent
+    register_agent(sub, DATA)
     from tgx_concierge import register as register_concierge
     register_concierge(sub, cmd_concierge)
 

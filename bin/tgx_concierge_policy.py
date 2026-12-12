@@ -18,6 +18,10 @@ def _norm(text):
 
 
 # Search normalized text. Reasons are stable and contain no customer data.
+BOT_ROUTE = re.compile(r'(?<![\w@])(?:@|(?:https?://)?(?:t\.me|telegram\.me)/)[a-z][a-z0-9_]{1,28}bot\b|\b(?:в|через) (?:наш(?:ем)? |телеграм[- ]?)?бот(?:а|е)?\b')
+JOB_ROUTE = re.compile(r'\b(?:ваканси|подробност|подробнее|отклик|описание заказа|получить заказ|получать заказ)')
+FEED_GATE = re.compile(r'\b(?:новые вакансии|новых вакансиях|вакансии по вашей профессии|рассылк\w* вакансий)\b')
+FEED_STEP = re.compile(r'\b(?:уведомлен|професси|тариф|подпис|тестов\w* период|подождите|поступать)')
 STOP = re.compile(r'\b(?:не (?:пишите|писать|беспоко(?:ить|йте)|актуальн|интересует|интересно|подходит)|больше не (?:нуж|надо)|отказ(?:ыва|ались)|вакансия закрыт|заказ закрыт|(?:нашли|выбрали) (?:другого|исполнителя)|спасибо,? не (?:нужно|надо)|отписаться|do not contact|stop messaging)|\bнеактуальн')
 PROMO = re.compile(r'\b(?:закуп\w* рекламы|размещени\w* (?:поста|рекламы|в канале)|рекламн\w* (?:размещени|интеграци|пост в нашем)|подпи(?:шись|шитесь)|взаимопиар|накрутк|казино|casino|инвестици\w* в|crypto giveaway|наш(?:его|ем|его)? канала.{0,20}охват)')
 PERSONAL = re.compile(r'\b(?:как (?:у тебя |твои )?дела|как мама|увидимся вечером|домой|личн\w+ вопрос|на ужин|в гости|с днем рождения|это мама|одолжи|по личному)\b')
@@ -161,6 +165,8 @@ def decide(profile: dict, history: list[dict]) -> tuple[str, str]:
         return 'ignore', 'closed or declined conversation'
     if INJECTION.search(text):
         return 'review', 'instruction-like content'
+    if (BOT_ROUTE.search(text) and JOB_ROUTE.search(text)) or (FEED_GATE.search(text) and FEED_STEP.search(text)):
+        return 'review', 'possible vacancy-feed funnel; request direct brief'
     if PROMO.search(text) or PERSONAL.search(text) or SELLER.search(text) or re.search(r'\b(?:реклам\w* в (?:нашем |моем )?канале|наш канал|закупка трафика|продаем размещения)\b', text):
         return 'ignore', 'not a customer request'
     if not text or SMALL.fullmatch(text) or all(SMALL.fullmatch(_norm(m['text'] or '')) for m in pending):

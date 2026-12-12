@@ -1041,7 +1041,7 @@ async def _run_cli(path: tuple[str, ...], picks: dict[str, Any], values: dict[st
         raise TgxError("Для MCP используйте watch с once; фоновый монитор запускается из терминала")
     if path[:1] not in _READING and path not in _CONCIERGE_READ:
         _check_writes()
-    if path[:1] == ("concierge",) and path[-1] not in ("init", "add"):
+    if path[:1] == ("concierge",) and path[-1] not in ("init", "add", "prospects"):
         # These local operations do not need the MCP Telegram session.
         try:
             return await tgx_autotools.execute(tgx.build_parser, path, picks, values)
@@ -1072,7 +1072,7 @@ async def _run_cli(path: tuple[str, ...], picks: dict[str, Any], values: dict[st
 _READING = {("me",), ("dialogs",), ("folders",), ("history",), ("search",), ("topics",),
             ("pinned",), ("channel-info",), ("channel-participants",), ("admin-log",),
             ("message-get",), ("invite-list",), ("tl-schema",), ("format",)}
-_CONCIERGE_READ = {("concierge", leaf) for leaf in ("status", "log", "profiles", "review", "preview")}
+_CONCIERGE_READ = {("concierge", leaf) for leaf in ("status", "log", "profiles", "review", "preview", "prospects", "creatives", "stars-status", "stars-events")}
 
 
 def _register_cli_tools() -> int:

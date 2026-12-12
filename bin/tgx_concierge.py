@@ -25,6 +25,15 @@ def register(sub, handler):
     p = sub.add_parser('concierge', help='автоответы по заказам в личке (только после настройки)')
     p.set_defaults(func=handler)
     parts = p.add_subparsers(dest='operation', required=True)
+    import tgx_stars_ledger, tgx_stars_transport, tgx_sbp_handoff
+    for module in (tgx_stars_ledger,tgx_stars_transport,tgx_sbp_handoff):
+        prior=set(parts.choices)
+        module.register(parts)
+        for leaf in parts.choices.keys()-prior:
+            parts.choices[leaf].set_defaults(payment_handler=module.command)
+    merchant=parts.add_parser('stars-service',help='управлять отдельной службой Stars в launchd')
+    merchant.add_argument('action',choices=('start','stop','status'))
+    merchant.add_argument('--as',dest='payment_bot',required=True)
     init = parts.add_parser('init', help='привязать настройки к текущему аккаунту; отправка выключена')
     cfg = parts.add_parser('configure', help='изменить свои ответы и режим обнаружения; затем перезапустить службу')
     for target in (init, cfg):
@@ -33,6 +42,8 @@ def register(sub, handler):
         for key in ('discover','model'):
             target.add_argument('--'+key, action=argparse.BooleanOptionalAction, default=None)
         target.add_argument('--interval', type=positive, metavar='SEC')
+        target.add_argument('--payment-support',metavar='@USER',help='публичный Telegram-контакт поддержки для /paysupport')
+        target.add_argument('--mini-app-url',metavar='HTTPS_URL',help='доверенная страница инструментов; пустая строка выключает встроенные Mini Apps')
     add = parts.add_parser('add', help='разрешить ответы только на будущие сообщения этого пользователя')
     add.add_argument('peer',help='точный @username или положительный user ID')
     add.add_argument('--kind',choices=sorted(KINDS-{'new_job'}))
@@ -40,6 +51,12 @@ def register(sub, handler):
         add.add_argument('--'+key)
     rm=parts.add_parser('remove',help='исключить диалог из автоматических ответов');rm.add_argument('peer_id',type=positive)
     parts.add_parser('profiles',help='настроенные собеседники и площадки')
+    parts.add_parser('hunt-on',help='разрешить службе искать заказы и писать по приглашениям из hunt.json')
+    parts.add_parser('hunt-off',help='запретить новые отклики, не останавливая обработку входящих')
+    parts.add_parser('prospects',help='свежие подходящие объявления из hunt.json; без отправки')
+    parts.add_parser('creatives',help='подтверждённые отправки, ответы, заказы и оплаты по кейсу')
+    outcome=parts.add_parser('outcome',help='подтвердить заказ или оплату по конкретному доказательству')
+    outcome.add_argument('peer_id',type=positive);outcome.add_argument('stage',choices=('order','paid'));outcome.add_argument('evidence')
     run=parts.add_parser('run',help='дежурить в терминале; новые подходящие входящие получают реальные ответы');run.add_argument('--once',action='store_true');run.add_argument('--interval',type=positive)
     preview=parts.add_parser('preview',help='проверить решение по тексту без Telegram и отправки');preview.add_argument('peer_id',type=positive);preview.add_argument('text')
     for key, desc in [('status','состояние процесса и последний успешный обход'),('start','включить отдельное дежурство launchd на macOS'),('stop','выключить службу launchd')]:parts.add_parser(key,help=desc)
@@ -91,6 +108,16 @@ def edit_lock(root):
 
 def options(cfg,args):
     cfg['defaults'].update({k:getattr(args,k) for k in FACTS if getattr(args,k) is not None})
+    support=getattr(args,'payment_support',None)
+    if support is not None:
+        import re
+        if not re.fullmatch(r'@[A-Za-z][A-Za-z0-9_]{3,31}',support):
+            raise ValueError('payment-support: укажите @username')
+        cfg['payment_support']=support
+    if getattr(args,'mini_app_url',None) is not None:
+        from tgx_stars_tools import catalog
+        cfg['mini_app_url']=args.mini_app_url
+        catalog(cfg)
     for k in ('discover','model','interval'):
         if getattr(args,k) is not None:cfg[k]=getattr(args,k)
     return cfg
@@ -135,6 +162,16 @@ async def command(args,data,make_client,entry):
             result={'configured':True,'account':me.id,'sending':False}
         else:
             cfg=settings(conf)
+            from tgx_prospect import campaign, enabled
+            if op=='stars-service':
+                if args.action=='start' and not cfg.get('payment_support'):
+                    raise ValueError('Сначала настройте configure --payment-support @USER')
+                render.emit(manage(args.action,root,entry,payment_bot=args.payment_bot))
+                return
+            if hasattr(args,'payment_handler'):
+                result=await args.payment_handler(args,root,cfg,make_client)
+                if result is not None: render.emit(result)
+                return
             if op=='configure':
                 with edit_lock(root):cfg=options(read(conf),args);save(conf,cfg)
                 result={'config':str(conf),'restart_required':True}
@@ -161,6 +198,26 @@ async def command(args,data,make_client,entry):
                         db.execute('insert or ignore into closed values(?)',(args.peer_id,))
                     items.pop(str(args.peer_id),None);save(peers,items)
                 result={'blocked_peer':args.peer_id}
+            elif op in ('hunt-on','hunt-off'):
+                with edit_lock(root):
+                    flag=root/'hunt.enabled'
+                    if op=='hunt-on':
+                        campaign(root)
+                        save(flag,cfg['account'])
+                    else:flag.unlink(missing_ok=True)
+                result={'outreach_enabled':enabled(root,cfg['account'])}
+            elif op=='prospects':
+                from tgx_concierge_worker import connection
+                from tgx_prospect_finder import find
+                sources,offers=campaign(root)
+                async with connection(make_client,cfg['account']) as c:
+                    result=[item for item in await find(c,sources,max_age_days=7,limit=90) if item['kind'] in {o['kind'] for o in offers}]
+            elif op in ('creatives','outcome'):
+                from tgx_concierge_worker import check_owner,database
+                from tgx_prospect_report import mark,report
+                with closing(database(root/'jobs.sqlite')) as db:
+                    check_owner(db,cfg['account'])
+                    result=report(db,cfg['account']) if op=='creatives' else mark(db,cfg['account'],args.peer_id,args.stage,args.evidence)
             elif op=='profiles':result=read(peers)
             elif op=='preview':
                 profile=read(peers).get(str(args.peer_id))

@@ -106,12 +106,21 @@ def _private_logs(root: Path) -> None:
             os.close(fd)
 
 
-def manage(action: str, root: Path, entry: Path) -> dict:
+def manage(action: str, root: Path, entry: Path, *, payment_bot: str | None = None) -> dict:
     if action not in {'start', 'stop', 'status'}:
         raise ValueError(f'Unknown concierge service action: {action}')
     home = root.expanduser().absolute().parents[1].resolve()
     root = home / 'data' / 'job-concierge'
     label = 'org.tgx.concierge.' + hashlib.sha256(os.fsencode(home)).hexdigest()
+    command = ['concierge','run']
+    logroot = root
+    if payment_bot is not None:
+        bot = payment_bot.removeprefix('@').lower()
+        if not re.fullmatch(r'[a-z][a-z0-9_]{1,28}bot', bot):
+            raise ValueError('Укажите username платёжного бота')
+        label += '.stars.' + bot
+        command = ['concierge','stars-listen','--as',bot]
+        logroot = root / ('stars-' + bot)
     supported = sys.platform == 'darwin'
     info = {'supported': supported, 'label': label, 'plist': None, 'installed': False}
     if not supported:
@@ -140,16 +149,16 @@ def manage(action: str, root: Path, entry: Path) -> dict:
                 return dict(info, installed=False, state='stopped', loaded=False, pid=None)
 
             desired = plistlib.dumps({
-                'Label': label, 'ProgramArguments': [sys.executable, str(entry.resolve()), 'concierge', 'run'],
+                'Label': label, 'ProgramArguments': [sys.executable, str(entry.resolve()), *command],
                 'EnvironmentVariables': {'TGX_HOME': str(home), 'PYTHONUNBUFFERED': '1'},
                 'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 30, 'Umask': 0o077,
-                'StandardOutPath': str(root / 'events.log'), 'StandardErrorPath': str(root / 'errors.log'),
+                'StandardOutPath': str(logroot / 'events.log'), 'StandardErrorPath': str(logroot / 'errors.log'),
             })
             if current['loaded']:
                 if old != desired:
                     raise ServiceError('Loaded LaunchAgent configuration differs; use tgx concierge stop before starting again')
                 return {**info, 'installed': True, **current}
-            _private_logs(root)
+            _private_logs(logroot)
             if old != desired:
                 _atomic(plist, desired)
             result = _launchctl('bootstrap', domain, str(plist))

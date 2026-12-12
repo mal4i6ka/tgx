@@ -19,7 +19,8 @@ import json
 from typing import Any, Callable, Iterator
 
 # Диалог с пользователем или бесконечный цикл — инструментом быть не может.
-SKIP = {("ui",), ("auth",), ("banner",), ("tl-schema",), ("concierge", "run")}
+SKIP = {("ui",), ("auth",), ("agent",), ("live",), ("banner",), ("tl-schema",), ("concierge", "run")}
+SKIP.update({('concierge', name) for name in ('stars-listen','stars-refund','sbp-setup','sbp-send')})
 
 # Аргументы, которые в MCP не имеют смысла: вывод и так разбирается машиной.
 DROP = {"jsonl", "json"}

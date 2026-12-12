@@ -51,6 +51,8 @@ def database(path):
             CREATE TABLE IF NOT EXISTS pending_terms(peer INTEGER,mid INTEGER,digest BLOB NOT NULL, PRIMARY KEY(peer,mid));
             CREATE INDEX IF NOT EXISTS decisions_by_time ON decisions(at,state);''')
         delivery.ensure_schema(db)
+        from tgx_prospect import ensure_schema
+        ensure_schema(db)
         return db
     except BaseException:
         db.close()
@@ -75,7 +77,7 @@ def check_owner(db, account, *, verified=False):
     if type(account) is not int or not 0 < account < 2**63 or (owner is not None and owner != account):
         raise AccountMismatch('concierge database/config account mismatch')
     if owner is None:
-        for table in ('settings', 'progress', 'closed', 'decisions', 'enrolled', 'baseline', 'reply_outbox', 'pending_terms'):
+        for table in ('settings', 'progress', 'closed', 'decisions', 'enrolled', 'baseline', 'reply_outbox', 'pending_terms', 'pitches'):
             if db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone():
                 raise AccountMismatch('existing concierge database has no verified account binding')
         if verified:
@@ -147,6 +149,8 @@ def configured(root, settings):
 
 
 def profiles(db, settings, known):
+    for peer,mid,kind,url,price in db.execute("SELECT peer,sent_mid,kind,case_url,price FROM pitches WHERE account=? AND state='sent' AND sent_mid>0",(settings.get('account'),)):
+        known.setdefault(peer,{**settings['defaults'],'kind':kind,'case':url,'price':price,'floor':mid,'model':settings['model']})
     if settings['discover'] is True:
         campaigns = {c['name']: c for c in settings['campaigns']}
         for peer, kind in db.execute('SELECT peer,kind FROM enrolled'):
@@ -355,6 +359,10 @@ async def cycle(root, settings, make_client, db):
             finish(db, peer, mid, action, value[:120])
         else:
             raise RuntimeError('invalid concierge policy action')
+    from tgx_prospect import enabled, tick
+    if enabled(root,account) or db.execute('SELECT 1 FROM pitches WHERE account=? LIMIT 1',(account,)).fetchone():
+        async with connection(make_client,account) as client:
+            await tick(root,account,client,db,manual,event)
     with db:
         put_setting(db, 'last_ok', time.time())
     return len(known)

@@ -61,6 +61,17 @@ class ConciergeServiceTests(unittest.TestCase):
         with patch.object(service.sys, 'platform', platform):
             return service.manage(action, root or self.root, self.entry)
 
+    def test_stars_service_does_not_stop_inbox(self):
+        inbox=self.manage('start')
+        with patch.object(service.sys,'platform','darwin'):
+            def merchant(action):
+                return service.manage(action,self.root,self.entry,payment_bot='@Example_Bot')
+            result=merchant('start')
+            settings=plistlib.loads(Path(result['plist']).read_bytes())
+            self.assertEqual(settings['ProgramArguments'][-3:],['stars-listen','--as','example_bot'])
+            self.assertNotEqual(inbox['label'],result['label'])
+            self.assertFalse(merchant('stop')['loaded'])
+        self.assertTrue(self.manage('status')['loaded'])
     def test_other_platforms_status_without_side_effects_and_actionable_error(self):
         self.assertEqual(self.manage('status', platform='linux')['state'], 'unsupported')
         for action in ('start', 'stop'):
