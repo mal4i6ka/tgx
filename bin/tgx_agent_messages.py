@@ -19,10 +19,10 @@ def button(label, action, style=None):
 
 
 def menu(shared):
-    switch = button('💬 Отдельный чат', 'private') if shared else button('🖥 В терминал', 'connect')
+    switch = button('🖥 Сессии', 'sessions')
     rows = [[button('📋 Задачи', 'tasks'), button('📊 Заказы', 'report')]]
     if shared:
-        return rows + [[switch]]
+        return rows + [[switch,button('💬 Отдельный чат','private')]]
     return [[button('🛠 Новая задача', 'compose', 'primary')], *rows, [switch, button('Новый диалог', 'reset')]]
 
 
@@ -43,7 +43,7 @@ def pieces(text, limit):
 
 async def send(api, owner, text, keys=None):
     base = {'chat_id': owner, 'protect_content': True}
-    rows = keys or [[button('☰ Меню', 'start')]]
+    rows = keys or [[button('☰ Меню', 'start'),button('🖥 Сессии','sessions')]]
     # Bound UTF-16 length even when the entire answer consists of astral symbols.
     parts = list(pieces(text.strip() or 'Нет текста ответа.', 16000))
     for index, part in enumerate(parts):

@@ -1,6 +1,5 @@
 """Single-owner Telegram inbox for a dedicated local omp session."""
 import asyncio
-import json
 from contextlib import closing
 import os
 import re
@@ -14,6 +13,7 @@ import uuid
 
 from tgx_stars_transport import ApiError, credentials, direct, identify, listener_lock, payer
 from tgx_agent_messages import Draft, UPDATES, button, menu, send
+from tgx_agent_sessions import EXTENSION, atomic, current, describe, install, relay, sessions
 
 
 def register(sub, data):
@@ -24,7 +24,8 @@ def register(sub, data):
     p.add_argument('--once', action='store_true')
     p.set_defaults(func=run, agent_data=data)
     live=sub.add_parser('live', help='открыть сессию omp с доступом владельца через Telegram')
-    live.add_argument('session_id',type=uuid.UUID)
+    live.add_argument('session_id',type=uuid.UUID,nargs='?')
+    live.add_argument('--install',action='store_true',help='подключать все интерактивные терминалы omp этого пользователя')
     live.add_argument('--as',dest='bot',required=True)
     live.set_defaults(func=terminal,agent_data=data)
 
@@ -33,42 +34,13 @@ async def terminal(args):
     _,bot,_=credentials(args.bot)
     root=args.agent_data/'agent'/str(bot)
     root.mkdir(parents=True,mode=0o700,exist_ok=True)
-    sid=str(args.session_id)
-    path=root/'live.sock'
-    if path.exists():
-        try:
-            _,w=await asyncio.open_unix_connection(path)
-        except ConnectionRefusedError:
-            path.unlink()
-        else:
-            w.close()
-            raise SystemExit('Уже есть активная сессия моста')
-    os.environ.update(TGX_LIVE_SOCKET=str(path.resolve()),TGX_LIVE_SESSION=sid)
-    (root/'live.id').write_text(sid)
-    os.execvp('omp',['omp','--resume',sid,'--extension',str(Path(__file__).with_name('tgx_live.ts'))])
-
-
-async def relay(root,sid,text=None,progress=None):
-    try:
-        reader,writer=await asyncio.open_unix_connection(root/'live.sock',limit=4*1024*1024)
-    except OSError:
-        return 'Терминал не подключён. Запустите tgx live или вернитесь в /private.'
-    try:
-        payload=dict(session=sid,text=text,ping=text is None,tag=secrets.token_hex(8))
-        writer.write(json.dumps(payload,ensure_ascii=False).encode()+b'\n')
-        await writer.drain()
-        async with asyncio.timeout(600):
-            if text is None:
-                return (await reader.read()).decode()
-            async for line in reader:
-                event=json.loads(line)
-                if 'answer' in event:
-                    return event['answer']
-                if progress and 'delta' in event:
-                    progress(event['delta'])
-        return 'Ответ не получен. Проверьте терминал.'
-    finally:
-        writer.close()
+    if args.install and not args.session_id:
+        install(root)
+        return
+    if not args.session_id or args.install:
+        raise SystemExit('Укажите SESSION_UUID или --install')
+    os.environ['TGX_LIVE_ROOT']=str(root.resolve())
+    os.execvp('omp',['omp','--resume',str(args.session_id),'--extension',str(EXTENSION)])
 
 
 def authorized(msg, owner):
@@ -103,33 +75,41 @@ async def route(db, api, args, msg, root, progress=None):
     from tgx_agent_media import MediaError, receive
     mid = msg['message_id']; text = (msg.get('text') or '').strip()
     mode=root/'shared.id'
-    if text=='/connect':
-        return '## 🖥 Общая сессия\n\nСообщения будут иметь доступ к инструментам открытого терминала. Подключиться?', [[button('Подключить','shared','primary'),button('Назад','start')]]
+    sid=current(root)
+    if text in ('/sessions','/shared','/connect') or 'page' in msg:
+        return await sessions(root,msg.get('page',0))
+    if 'pick' in msg:
+        choice=msg['pick']
+        info=await describe(root,choice)
+        if not info:
+            return 'Сессия уже закрыта или не отвечает. Выбор не изменён.',[[button('Сессии','sessions')]]
+        atomic(mode,choice)
+        return '## 🖥 Подключено\n\n    '+info[0]+'\n\nДоступны инструменты терминала.',menu(True)
     if text=='/reset':
         return '## Новый диалог\n\nСбросить контекст и отменить ожидающие задачи?', [[button('Начать заново','new','danger'),button('Назад','start')]]
-    if text=='/shared':
-        if not (root/'live.id').exists():return 'Сначала подключите терминал через tgx live.',None
-        sid=(root/'live.id').read_text()
-        result=await relay(root,sid)
-        if result!='online':return result,None
-        mode.write_text(sid)
-        return 'Подключён терминал omp. Сообщения имеют права этой сессии, включая инструменты. /private — выйти.',None
     if text=='/private':
-        mode.unlink(missing_ok=True)
-        return 'Отдельный чат без инструментов.',None
-    if mode.exists() and msg.get('approval'):
+        atomic(mode,'private')
+        return 'Отдельный чат без инструментов.',menu(False)
+    if sid and msg.get('approval'):
         return 'Переключитесь в отдельный чат перед запуском задачи.',menu(True)
-    if mode.exists() and text not in ('/report','/tasks','/help','/start'):
+    if sid and text not in ('/report','/tasks','/help','/start'):
+        if text=='/compose':return 'В общей сессии отправьте задачу обычным сообщением.',menu(True)
         if text=='/new':return 'Для сброса отдельного чата сначала /private.',None
         with tempfile.TemporaryDirectory(dir=root) as folder:
             if not text:
                 text,files=await receive(api,api._token,msg,Path(folder))
                 if files:text+='\nВложения для чтения: '+', '.join(map(str,files))
-            return await relay(root,mode.read_text(),text,progress),None
+            try:
+                return await relay(root,sid,text,progress),None
+            except (OSError,ValueError,asyncio.TimeoutError):
+                return 'Связь с терминалом потеряна. Проверьте результат до повтора.',[[button('Сессии','sessions')]]
     if text in ('/start','/help'):
-        status='🖥 Общая сессия с инструментами' if mode.exists() else '💬 Отдельный чат без инструментов'
+        status='💬 Отдельный чат без инструментов'
+        if sid:
+            info=await describe(root,sid)
+            status='🖥 '+info[0].replace('`','') if info else 'Терминал недоступен'
         return (f'## Личный помощник\n\n**{status}**\n\nНапишите вопрос или пришлите фото, документ или голосовое.'
-                '\n\nВ отдельном чате используйте `/task текст` для работы с инструментами. Задача начнётся после подтверждения.'),menu(mode.exists())
+                '\n\nВ отдельном чате используйте `/task текст` для работы с инструментами. Задача начнётся после подтверждения.'),menu(bool(sid))
     if text=='/report':return report(args.agent_data),None
     if text=='/new':
         with db:
@@ -186,7 +166,7 @@ async def callback(api, query, owner, bot):
     data=query.get('data','')
     valid=(payer(query)==owner and chat.get('type')=='private' and chat.get('id')==owner
            and (source.get('from') or {}).get('id')==bot and direct(source)
-           and isinstance(data,str) and re.fullmatch(r'agent:(start|tasks|report|connect|shared|private|reset|new|compose|(?:run|cancel):[a-f0-9]{16})',data))
+           and isinstance(data,str) and re.fullmatch(r'agent:(start|tasks|report|connect|shared|sessions|private|reset|new|compose|page:[0-9]{1,5}|(?:pick|run|cancel):[a-f0-9]{16})',data))
     try:
         await api.call('answerCallbackQuery',{'callback_query_id':query['id']},timeout=3)
     except ApiError:
@@ -194,7 +174,11 @@ async def callback(api, query, owner, bot):
     if not valid:return None
     action=data[6:]
     msg={'message_id':source['message_id']}
-    if ':' in action:
+    if action.startswith('pick:'):
+        msg['pick']=action[5:]
+    elif action.startswith('page:'):
+        msg['page']=int(action[5:])
+    elif ':' in action:
         msg['approval']=action
     else:
         msg['text']='/'+action
@@ -203,7 +187,7 @@ async def callback(api, query, owner, bot):
 
 async def respond(db,api,args,msg,root,cursor):
     text=msg.get('text','')
-    shared=(root/'shared.id').exists()
+    shared=bool(current(root))
     if text=='/compose' and not shared:
         result=await api.call('sendMessage',{'chat_id':args.owner,'text':'🛠 Опишите задачу одним сообщением. Перед запуском я попрошу подтверждение.',
             'protect_content':True,'reply_markup':{'force_reply':True,'input_field_placeholder':'Описание задачи'}})
@@ -221,7 +205,7 @@ async def respond(db,api,args,msg,root,cursor):
                 return
             text=msg['text']='/task '+text
     work=msg.get('approval','').startswith('run:')
-    generates=work or (not msg.get('approval') and not text.strip().startswith('/'))
+    generates=work or (not msg.get('approval') and 'pick' not in msg and 'page' not in msg and not text.strip().startswith('/'))
     if generates:
         draft=Draft(api,args.owner,not shared and not work and not args.once)
         reply,keys=await draft.run(route(db,api,args,msg,root,draft.add),cursor)
