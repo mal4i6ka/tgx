@@ -47,6 +47,32 @@ sys.exit({status})
         ],progress=previews.append), 'Готово')
         self.assertEqual(previews,['Гото'])
 
+    async def test_checklist_and_supplement_do_not_replace_report(self):
+        def answer(text):
+            return dict(role='assistant',stopReason='stop',content=[dict(type='text',text=text)])
+        phases=[dict(tasks=[dict(content='Review',status='completed')])]
+        result=dict(role='toolResult',toolName='todo',details=dict(phases=phases),content=[])
+        events=[dict(type='message_end',message=result),
+                dict(type='agent_end',isTerminal=True,messages=[
+                    answer('another turn'),dict(role='user'),result,answer('Report'),
+                    dict(role='developer'),answer('Correction'),dict(role='developer')])]
+        previews=[]
+        self.assertEqual(await self.run_events(events,progress=previews.append),'Report\n\nCorrection')
+        self.assertEqual(previews,[phases])
+
+    async def test_only_completed_public_step_is_saved(self):
+        step=dict(role='assistant',stopReason='toolUse',content=[
+            dict(type='thinking',thinking='private'),
+            dict(type='text',text='Step',textSignature='{"phase":"commentary"}'),
+            dict(type='toolCall',arguments={'private':'private'})])
+        final=dict(role='assistant',stopReason='stop',content=[dict(type='text',text='Final')])
+        previews=[]
+        events=[dict(type='message_end',message=m) for m in
+                [step,dict(step,stopReason='error'),dict(role='toolResult',content=[]),final]]
+        events.append(dict(type='agent_end',isTerminal=True,messages=[step,final]))
+        self.assertEqual(await self.run_events(events,progress=previews.append),'Final')
+        self.assertEqual(previews,[{'report':'Step'}])
+
     async def test_incomplete_or_failed_turn_never_sends_partial_answer(self):
         for terminal, reason, status in [(False, 'stop', 0), (True, 'error', 0), (True, 'stop', 1)]:
             with self.subTest(terminal=terminal, reason=reason, status=status):

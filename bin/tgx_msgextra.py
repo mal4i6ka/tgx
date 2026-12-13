@@ -723,15 +723,33 @@ class Extra:
         return [{"обновление": type(u).__name__.replace("Update", "")}
                 for u in getattr(result, "updates", None) or []]
 
-    async def rich_message(self, peer: Any, message_id: int) -> dict[str, Any]:
-        """Богатое сообщение целиком — то, что рисует `history`."""
-        from telethon.tl import functions
+    async def rich_message(self, peer: Any, message_id: int, *, photos=None) -> dict[str, Any]:
+        """GetRichMessage returns a messages.Messages envelope, not a Message."""
+        from telethon.tl import functions, types
+        import tgx_rich
 
         result = await self._call(functions.messages.GetRichMessageRequest(
             peer=peer, id=message_id))
-        blocks = getattr(getattr(result, "rich_message", None), "blocks", None) or []
-        return {"сообщение": message_id, "блоков": len(blocks),
-                "виды": sorted({type(b).__name__.replace("PageBlock", "") for b in blocks})}
+        message = next((m for m in result.messages if m.id == message_id), None)
+        rich = getattr(message, "rich_message", None)
+        if not rich:
+            raise MsgError("Богатое сообщение не найдено или недоступно.")
+        blocks = tgx_rich.block_info(rich)
+        out = {"сообщение": message_id, "блоков": len(blocks),
+               "виды": sorted({b["type"] for b in blocks}), "rich_blocks": blocks,
+               "text": tgx_rich.render_message(rich).plain.strip()}
+        if photos is not None:
+            if getattr(message, "noforwards", False):
+                raise MsgError("Сохранение содержимого запрещено.")
+            photos.mkdir(mode=0o700, parents=True, exist_ok=False)
+            out["photos"] = {}
+            for photo in rich.photos:
+                if isinstance(photo, types.Photo):
+                    path = photos / f"{photo.id}.jpg"
+                    with path.open("xb") as stream:
+                        await self.client.download_media(photo, file=stream)
+                    out["photos"][str(photo.id)] = str(path)
+        return out
 
     async def drop_call_history(self, *, both: bool = False) -> dict[str, Any]:
         """Стереть список звонков."""

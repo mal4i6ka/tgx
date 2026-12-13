@@ -12,7 +12,7 @@ from pathlib import Path
 from tgx_agent_messages import button
 from tgx_stars_transport import credentials,identify,ApiError
 
-NAMES={'inbox':'Личные диалоги','threads':'Ответы на объявления','community':'Сообщества','leads':'Сбор заказов','jobs':'Менеджер','stars':'Платежи','notify':'Уведомления'}
+NAMES={'inbox':'Личные диалоги','threads':'Ответы на объявления','community':'Сообщества','leads':'Сбор заказов','jobs':'Менеджер','stars':'Платежи','notify':'Уведомления','social':'Threads · ответы'}
 
 
 def status(data):
@@ -47,7 +47,13 @@ def event(db,name,line,now):
     try:e=json.loads(line)
     except ValueError:return
     k=e.get('event','')
-    if k=='scan':health(db,name,now,e['checked']==e['total'],f"{e['checked']}/{e['total']}")
+    if k=='scan':
+        detail=f"{e['checked']}/{e['total']}"
+        if name=='social':
+            detail='проверено '+detail
+            if 'replies' in e:detail+=f" · ответов в API: {e['replies']}"
+            if e.get('error'):detail+=' · '+e['error']
+        health(db,name,e['at'] if name=='social' else now,e['checked']==e['total'],detail)
     elif k=='offer_watch_ready':health(db,name,now,True,f"веток: {e['threads']}")
     elif k=='community_checked':health(db,name,now,True,'Сербия: '+('принят' if e['admitted'] else 'ожидание'))
     elif k in ('message','new_dialog'):

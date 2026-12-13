@@ -12,7 +12,7 @@ import time
 import uuid
 
 from tgx_stars_transport import ApiError, credentials, direct, identify, listener_lock, payer
-from tgx_agent_messages import Draft, UPDATES, button, menu, send
+from tgx_agent_messages import Draft, UPDATES, _reply_prompt, button, menu, send
 from tgx_agent_sessions import EXTENSION, atomic, current, describe, install, relay, sessions
 
 
@@ -22,6 +22,8 @@ def register(sub, data):
     p.add_argument('--owner', type=int, required=True, help='числовой ID владельца')
     p.add_argument('--cwd', type=Path, default=Path.cwd())
     p.add_argument('--once', action='store_true')
+    p.add_argument('--native-todos', action='store_true', default=os.getenv('TGX_NATIVE_TODOS')=='1',
+                   help='создавать списки от имени владельца Premium в чате с этим ботом')
     p.set_defaults(func=run, agent_data=data)
     live=sub.add_parser('live', help='открыть сессию omp с доступом владельца через Telegram')
     live.add_argument('session_id',type=uuid.UUID,nargs='?')
@@ -104,7 +106,7 @@ async def route(db, api, args, msg, root, progress=None):
                 text,files=await receive(api,api._token,msg,Path(folder))
                 if files:text+='\nВложения для чтения: '+', '.join(map(str,files))
             try:
-                return await relay(root,sid,text,progress),None
+                return await relay(root,sid,_reply_prompt(msg,text),progress),None
             except (OSError,ValueError,asyncio.TimeoutError):
                 return 'Связь с терминалом потеряна. Проверьте результат до повтора.',[[button('Сессии','sessions')]]
     if text in ('/start','/help'):
@@ -129,6 +131,9 @@ async def route(db, api, args, msg, root, progress=None):
     if text.startswith('/task '):
         prompt=text[6:].strip();key=secrets.token_hex(8)
         if len(prompt)>800:return 'Сократите задание до 800 знаков, чтобы проверить его целиком.',None
+        prompt=_reply_prompt(msg,prompt)
+        if len(prompt)+4*len(prompt.splitlines())>30000:
+            return 'Исходное сообщение слишком длинное для подтверждения. Пришлите задание отдельно.',None
         with db:
             db.execute("UPDATE tasks SET status='cancelled' WHERE status='pending'")
             db.execute("INSERT INTO tasks VALUES(?,?,'pending',?,?)",(mid,int(time.time()),prompt,key))
@@ -152,6 +157,8 @@ async def route(db, api, args, msg, root, progress=None):
             except MediaError as exc:
                 return str(exc),None
         if not text and not files:return 'Пришлите текст, фото, документ или голосовое.',None
+        if not work:
+            text=_reply_prompt(msg,text)
         session=db.execute('SELECT session,work FROM bridge').fetchone()[int(work)]
         try:
             result=await turn(args.omp,args.cwd,root/'sessions',session,text,files,work=work,progress=progress)
@@ -264,13 +271,21 @@ async def respond(db,api,args,msg,root,cursor):
             if shared or prompt[0]<=time.time():
                 await panel(db,api,args.owner,'Запрос на создание задачи устарел. Откройте меню.',None)
                 return
+            # The compose widget is not part of the user's task.
+            msg.pop('reply_to_message',None)
+            msg.pop('quote',None)
             text=msg['text']='/task '+text
     work=msg.get('approval','').startswith('run:')
     generates=work or (not msg.get('approval') and 'pick' not in msg and 'page' not in msg and not text.strip().startswith('/'))
     if work and not shared:
         await panel(db,api,args.owner,'## 🛠 Задача\n\nПроверяю подтверждение…',[])
     if generates:
-        draft=Draft(api,args.owner,not shared and not work and not args.once)
+        native=None
+        if getattr(args,'native_todos',False):
+            from tgx import make_client
+            from tgx_agent_checklist import NativePlan
+            native=NativePlan(make_client,args.owner,args.bot_id,args.bot.lstrip('@'))
+        draft=Draft(api,args.owner,not shared and not work and not args.once,native=native)
         reply,keys=await draft.run(route(db,api,args,msg,root,draft.add),cursor)
     else:
         reply,keys=await route(db,api,args,msg,root)
@@ -296,6 +311,9 @@ async def poll(db,api,args,root):
         else:
             msg=update.get('message') or {}
             if not authorized(msg,args.owner):continue
+            # Native plans and their service updates originate from the owner,
+            # but neither is a new prompt for the agent.
+            if not any(msg.get(k) for k in ('text','caption','photo','voice','document')):continue
         try:
             await respond(db,api,args,msg,root,uid+1)
         except ApiError as exc:

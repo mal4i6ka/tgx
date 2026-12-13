@@ -57,6 +57,8 @@ async def relay(root, key, text=None, progress=None):
                 event=json.loads(line)
                 if 'answer' in event: return event['answer']
                 if progress and 'delta' in event: progress(event['delta'])
+                if progress and 'todos' in event: progress(event['todos'])
+                if progress and event.get('report'): progress({'report':event['report']})
         raise ConnectionError('terminal disconnected')
     finally:
         writer.close()

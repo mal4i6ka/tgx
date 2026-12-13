@@ -82,6 +82,26 @@ export default function relay(pi: ExtensionAPI) {
     }
     if (pending.active && message.role === 'assistant') pending.socket.write('{"delta":""}\n');
   });
+  pi.on('message_end', ({message},ctx) => {
+    if (!pending?.active || ctx.sessionManager.getSessionId()!==id) return;
+    if (message.role==='assistant' && message.stopReason==='toolUse') {
+      // Commit only completed public prose, never deltas, tool arguments or reasoning.
+      const report = message.content.flatMap(b => {
+        if (b.type!=='text') return [];
+        let phase = 'phase' in b ? b.phase : undefined;
+        if (b.textSignature?.startsWith('{')) {
+          try { phase = JSON.parse(b.textSignature).phase ?? phase; }
+          catch { return []; }
+        }
+        return phase==null || phase==='commentary' ? [b.text] : [];
+      }).join('\n').trim();
+      if (report) pending.socket.write(JSON.stringify({report})+'\n');
+      return;
+    }
+    if (message.role!=='toolResult' || message.toolName!=='todo' || message.isError) return;
+    const phases = (message.details as {phases?:unknown} | undefined)?.phases;
+    if (Array.isArray(phases)) pending.socket.write(JSON.stringify({todos:phases})+'\n');
+  });
   pi.on('message_update', ({assistantMessageEvent:part},ctx) => {
     if (pending?.active && ctx.sessionManager.getSessionId()===id && part.type==='text_delta')
       pending.socket.write(JSON.stringify({delta:part.delta})+'\n');
@@ -94,11 +114,18 @@ export default function relay(pi: ExtensionAPI) {
     // the final assistant message, not to the last record in the transcript.
     const index = event.messages.findLastIndex(m => m.role === 'assistant');
     const last = event.messages[index];
-    const user = event.messages.findLast((m,i) => i < index && m.role === 'user');
+    const start = event.messages.findLastIndex((m,i) => i < index && m.role === 'user');
+    const user = event.messages[start];
     const content = user?.content;
     const prompt = typeof content === 'string' ? content : content?.find(c=>c.type==='text')?.text;
     if (ctx.sessionManager.getSessionId()!==id || !prompt?.startsWith(marker) || last?.role !== 'assistant' || last.stopReason!=='stop') return socket.destroy();
-    const answer = last.content.flatMap(b=>b.type==='text' && !b.textSignature?.includes('commentary') ? [b.text] : []).join('\n');
+    // A follow-up after an advisory must not replace the original report.
+    const answer = event.messages.slice(start+1,index+1).flatMap(m => {
+      if (m.role!=='assistant' || m.stopReason!=='stop') return [];
+      const text = m.content.flatMap(b=>b.type==='text' && !b.textSignature?.includes('commentary') &&
+        (!('phase' in b) || !b.phase || b.phase==='final_answer') ? [b.text] : []).join('\n').trim();
+      return text ? [text] : [];
+    }).join('\n\n');
     socket.end(JSON.stringify({answer})+'\n');
   });
   pi.on('session_shutdown', close);

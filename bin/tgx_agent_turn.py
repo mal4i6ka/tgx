@@ -17,19 +17,27 @@ def _answer(event: dict) -> str:
     messages = event.get('messages')
     if not event.get('isTerminal') or not messages:
         return ''
-    last = messages[-1]
-    if last.get('role') != 'assistant' or last.get('stopReason') != 'stop':
+    start = next((i+1 for i in reversed(range(len(messages))) if messages[i].get('role')=='user'),0)
+    replies = [m for m in messages[start:] if m.get('role')=='assistant']
+    if not replies or replies[-1].get('stopReason') != 'stop':
         return ''
+    return '\n\n'.join(filter(None, (_public_text(m,'final_answer') for m in replies if m.get('stopReason')=='stop')))
+
+
+def _public_text(last, expected):
     parts = []
     for block in last['content']:
         if block.get('type') != 'text':
             continue
         # Codex labels commentary and final text inside the text signature.
         phase = block.get('phase')
-        signature = block.get('textSignature', '')
+        signature = block.get('textSignature') or ''
         if signature.startswith('{'):
-            phase = json.loads(signature).get('phase', phase)
-        if phase in (None, 'final_answer'):
+            try:
+                phase = json.loads(signature).get('phase', phase)
+            except json.JSONDecodeError:
+                continue
+        if phase in (None, expected):
             parts.append(block['text'])
     return ''.join(parts).strip()
 
@@ -37,11 +45,21 @@ def _answer(event: dict) -> str:
 async def _result(proc: asyncio.subprocess.Process, progress=None) -> str:
     answer = ''
     async for line in proc.stdout:
-        if b'"agent_end"' not in line and not (progress and (b'"text_delta"' in line or b'"message_start"' in line)):
+        if b'"agent_end"' not in line and not (progress and (b'"text_delta"' in line or b'"message_start"' in line or b'"message_end"' in line)):
             continue
         event = json.loads(line)
         if event.get('type') == 'agent_end':
             answer = _answer(event)
+        elif progress and event.get('type') == 'message_end':
+            msg = event.get('message') or {}
+            if msg.get('role')=='assistant' and msg.get('stopReason')=='toolUse':
+                report = _public_text(msg, 'commentary')
+                if report:
+                    progress({'report':report})
+            elif msg.get('role')=='toolResult' and msg.get('toolName')=='todo' and not msg.get('isError'):
+                phases = (msg.get('details') or {}).get('phases')
+                if isinstance(phases,list):
+                    progress(phases)
         elif progress and event.get('type') == 'message_update':
             delta = event.get('assistantMessageEvent') or {}
             if delta.get('type') == 'text_delta':

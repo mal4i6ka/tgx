@@ -35,6 +35,72 @@ class Messages(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(drafts[0]['text'])
         self.assertIn(('sendChatAction',{'chat_id':1,'action':'typing'}),[c.args for c in calls])
 
+    async def test_checklist_edits_one_message_and_keeps_report_separate(self):
+        api=AsyncMock()
+        created=asyncio.Event()
+        async def call(method,fields,**kw):
+            if method=='sendMessage':
+                created.set()
+                return {'message_id':41}
+            return True
+        api.call.side_effect=call
+        draft=Draft(api,1,False)
+        async def generate():
+            draft.add([{'tasks':[{'content':'A < B & C','status':'in_progress'}]}])
+            await asyncio.wait_for(created.wait(),2)
+            draft.add([{'tasks':[{'content':'A < B & C','status':'completed'}]}])
+            return 'Отчёт'
+        await send(api,1,await draft.run(generate(),2))
+        posts=[c.args for c in api.call.call_args_list if c.args[0] in ('sendMessage','editMessageText','sendRichMessage')]
+        self.assertEqual([m for m,_ in posts],['sendMessage','editMessageText','sendRichMessage'])
+        self.assertIn('0/1',posts[0][1]['text'])
+        pins=[(c.args[0],c.args[1]['message_id']) for c in api.call.call_args_list
+              if c.args[0] in ('pinChatMessage','unpinChatMessage')]
+        self.assertEqual(pins,[('pinChatMessage',41),('unpinChatMessage',41)])
+        self.assertEqual(posts[1][1]['message_id'],41)
+        self.assertIn('✅ <s>A &lt; B &amp; C</s>',posts[1][1]['text'])
+        self.assertEqual(posts[2][1]['rich_message']['markdown'],'Отчёт')
+
+    async def test_native_plan_without_premium_falls_back_and_unpins(self):
+        from tgx_agent_checklist import NativePlan
+        api=AsyncMock()
+        client=AsyncMock()
+        client.get_me.return_value.id=1
+        client.get_me.return_value.bot=False
+        client.get_me.return_value.premium=False
+        plan=NativePlan(AsyncMock(return_value=client),1,2,'test_bot')
+        sent=asyncio.Event()
+        async def call(method,fields,**kw):
+            if method=='pinChatMessage':sent.set()
+            return {'message_id':72}
+        api.call.side_effect=call
+        draft=Draft(api,1,False,native=plan)
+        async def generate():
+            draft.add([dict(tasks=[dict(content='Check',status='in_progress')])])
+            await asyncio.wait_for(sent.wait(),2)
+            raise ValueError('cancelled work')
+        with self.assertRaises(ValueError):
+            await draft.run(generate(),1)
+        client.send_file.assert_not_awaited()
+        self.assertIn(('unpinChatMessage',{'chat_id':1,'message_id':72}),[c.args for c in api.call.call_args_list])
+
+    async def test_step_reports_survive_resets_and_finish_before_final(self):
+        api=AsyncMock()
+        draft=Draft(api,1,False)
+        async def generate():
+            draft.add('partial')
+            draft.add({'report':'First step'})
+            draft.add('')
+            draft.add({'report':'Second step'})
+            draft.add('')
+            return 'Final'
+        await send(api,1,await draft.run(generate(),1))
+        messages=[c.args[1] for c in api.call.call_args_list if c.args[0]=='sendRichMessage']
+        self.assertEqual([m['rich_message']['markdown'] for m in messages],['First step','Second step','Final'])
+        self.assertNotIn('reply_markup',messages[0])
+        self.assertIn('reply_markup',messages[-1])
+        self.assertFalse(any(c.args[0] in ('deleteMessage','editMessageText') for c in api.call.call_args_list))
+
     async def test_only_current_draft_is_stoppable(self):
         api=AsyncMock();draft=Draft(api,1,True)
         async def call(method,fields,**kw):

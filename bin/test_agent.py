@@ -51,6 +51,23 @@ class Bridge(IsolatedAsyncioTestCase):
         for field in ({'forward_origin':{}},{'chat':{'id':33,'type':'group'}},{'via_bot':{'id':1}}):
             self.assertFalse(a.authorized({**msg,**field},33))
 
+    async def test_selected_caption_in_private_turn_and_approved_reply(self):
+        with tempfile.TemporaryDirectory() as tmp,patch('tgx_agent_turn.turn',return_value='ok') as turn:
+            root=Path(tmp);db=sqlite3.connect(':memory:');self.addCleanup(db.close);a.setup(db,33)
+            args=SimpleNamespace(omp='omp',cwd=root)
+            msg={'message_id':9,'text':'уточни','quote':{'text':'второй','position':4},
+                 'reply_to_message':{'message_id':7,'caption':'🖼️ второй вариант'}}
+            await a.route(db,None,args,msg,root)
+            prompt=turn.await_args.args[4]
+            self.assertIn('🖼️ второй вариант',prompt)
+            self.assertIn('Цитата из сообщения:\n> второй',prompt)
+            self.assertTrue(prompt.endswith('уточни'))
+            preview,keys=await a.route(db,None,args,{**msg,'text':'/task уточни'},root)
+            self.assertIn('второй вариант',preview)
+            self.assertEqual(turn.await_count,1)
+            await a.route(db,None,args,{'message_id':10,'approval':keys[0][0]['callback_data'][6:]},root)
+            self.assertEqual(turn.await_args.args[4],prompt)
+
     async def test_approval_once(self):
         with tempfile.TemporaryDirectory() as tmp,patch('tgx_agent_turn.turn',return_value='ok') as turn:
             root=Path(tmp);db=sqlite3.connect(root/'db');self.addCleanup(db.close);a.setup(db,33)

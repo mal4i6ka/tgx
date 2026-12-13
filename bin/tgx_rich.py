@@ -547,9 +547,24 @@ def render_message(rich: Any, colors: dict[str, str] | None = None, width: int =
                 summary = rich_text(getattr(block, "title", None), colors)
                 add(Text(f"{indent}▸ ", style=accent).append_text(summary))
                 walk(getattr(block, "blocks", None) or [], indent + "  ")
+            elif kind == "PageBlockButtonRow":
+                for button in getattr(block, "buttons", None) or []:
+                    label = rich_text(button.text, colors).plain
+                    url = getattr(button.type, "url", None)
+                    add(Text(f"{indent}[{label}]" + (f" {url}" if url else ""), style=accent))
+                if not getattr(block, "buttons", None):
+                    add(Text(f"{indent}[кнопки]", style=accent))
             elif kind in {"PageBlockPhoto", "PageBlockVideo", "PageBlockAudio", "PageBlockCollage",
                           "PageBlockSlideshow", "PageBlockEmbed", "PageBlockMap"}:
-                add(Text(f"{indent}[{kind[len('PageBlock'):].lower()}]", style=accent))
+                name = kind[len("PageBlock"):].lower()
+                if kind in {"PageBlockSlideshow","PageBlockCollage"}:
+                    name = ("карусель" if kind == "PageBlockSlideshow" else "коллаж") + f": {len(block.items)}"
+                add(Text(f"{indent}[{name}]", style=accent))
+                caption = getattr(block, "caption", None)
+                for field in ("text", "credit"):
+                    line = rich_text(getattr(caption, field, None), colors)
+                    if line.plain:
+                        add(Text(indent).append_text(line), spacer=False)
             elif kind == "PageBlockFooter":
                 add(Text(f"{indent}— ", style=muted).append_text(text))
             elif getattr(block, "blocks", None):
@@ -870,11 +885,22 @@ def blocks_from_markdown(text: str, *, attachments: dict[str, str] | None = None
     return blocks
 
 
-# Отправка блоков работает, а чтение обратно — нет: конструкторы блочной формы
-# новее слоя 227, и Telethon отдаёт такое сообщение как MessageMediaUnsupported.
-# Получатель с обновлённым клиентом видит документ полностью; tgx — пока нет.
-BLOCKS_ARE_WRITE_ONLY = ("блочная форма новее слоя MTProto, который знает Telethon: "
-                         "отправить её можно, а показать в tgx — пока нет")
+def block_info(rich: Any) -> list[dict[str, Any]]:
+    """Public structure only: never serialize access hashes or callback payloads."""
+    def describe(block):
+        kind = type(block).__name__.removeprefix("PageBlock")
+        row = {"type": kind}
+        if kind in ("Slideshow", "Collage"):
+            row["items"] = [describe(item) for item in block.items]
+        if kind == "Photo":
+            row["photo_id"] = str(block.photo_id)
+        if kind == "ButtonRow":
+            row["buttons"] = [{"text": rich_text(b.text).plain, "url": getattr(b.type, "url", None)}
+                              for b in block.buttons]
+        if getattr(block, "blocks", None):
+            row["blocks"] = [describe(item) for item in block.blocks]
+        return row
+    return [describe(b) for b in rich.blocks]
 
 
 def check_blocks(blocks: Sequence[dict[str, Any]]) -> None:

@@ -1197,8 +1197,6 @@ def rich_blocks_regression() -> None:
             refused = True
         check(f"проверка отвергает {why}", refused)
 
-    check("ограничение блочной формы записано в модуле",
-          "новее слоя" in R.BLOCKS_ARE_WRITE_ONLY)
 
 
 def poll_regression() -> None:
@@ -3993,7 +3991,15 @@ def rich_render_regression() -> None:
         ],
         photos=[], documents=[], rtl=False, part=False,
     )
+    caption = types.PageCaption(types.TextPlain("Сравнение"), types.TextEmpty())
+    message.blocks.extend([
+        types.PageBlockSlideshow([types.PageBlockPhoto(i, caption) for i in [4, 7]], caption),
+        types.PageBlockButtonRow([types.PageButton(types.TextPlain("Релиз"), types.InlineButtonTypeUrl("https://example.org"))]),
+    ])
+    blocks = tgx_rich.block_info(message)
+    check("карусель сохраняет порядок фото", [b["photo_id"] for b in blocks[-2]["items"]] == ["4", "7"])
     rendered = str(tgx_rich.render_message(message))
+    check("видны карусель и ссылка кнопки", "[карусель: 2]" in rendered and "[Релиз] https://example.org" in rendered)
     check("headings are marked as headings", "# Заголовок" in rendered)
     check("inline styles survive into the text", "жирный" in rendered and "ссылка" in rendered)
     check("list items each get their own line", "• раз" in rendered and "• два" in rendered)

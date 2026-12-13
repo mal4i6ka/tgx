@@ -25,18 +25,13 @@ jobs:
     name: tgx_smoke · ${{ matrix.label }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Всё, что разрешает requirements.txt: самая старая Telethon, средняя и то,
-    # что получит свежая установка сегодня. Кнопки в слоях 227 и 229 устроены по-
-    # разному, а в 233 сменились вызовы форума и вывода подарка — переходники
-    # проверяются только на каждом слое отдельно.
+    # Проверяем минимальную и свежую версии в поддерживаемом слое.
     strategy:
       fail-fast: false
       matrix:
         include:
           - label: нижняя граница
-            telethon: telethon==1.44.0
-          - label: слой 229
-            telethon: telethon==1.45.0
+            telethon: telethon==1.46.0
           - label: свежая установка
             telethon: ""
     steps:
@@ -62,6 +57,11 @@ jobs:
           python -m venv .venv
           .venv/bin/pip install -q -r requirements.txt ${{ matrix.telethon }}
           .venv/bin/python -c "import telethon; print('Telethon', telethon.__version__)"
+
+      - name: Мост агента и ответы Threads без сети
+        run: |
+          .venv/bin/python -m unittest discover -s bin -p 'test_agent*.py'
+          .venv/bin/python -m unittest discover -s bin -p test_threads_replies.py
 
       - name: Монитор входящих без сети
         run: .venv/bin/python -m unittest discover -s bin -p test_watch.py

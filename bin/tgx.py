@@ -68,7 +68,7 @@ import tgx_triage
 import tgx_stickers
 import tgx_stories
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 BASE = Path(os.environ.get("TGX_HOME", Path.home() / "telegram-cli-tools"))
 DATA = BASE / "data"
@@ -2800,6 +2800,8 @@ async def cmd_tl_schema(args: argparse.Namespace) -> None:
 def msg_with_buttons_to_obj(msg: Any) -> dict[str, Any]:
     obj = msg_to_obj(msg)
     obj["buttons"] = [[getattr(b, "text", "") for b in row] for row in (getattr(msg, "buttons", None) or [])]
+    if obj["rich"]:
+        obj["rich_blocks"] = tgx_rich.block_info(msg.rich_message)
     obj["media"] = type(getattr(msg, "media", None)).__name__ if getattr(msg, "media", None) else None
     return obj
 
@@ -3804,7 +3806,7 @@ async def cmd_msgx(args: argparse.Namespace) -> None:
                 peer, args.id or 0,
                 anonymous=None if args.state == "show-status" else args.state == "on"),
             "extended-media": lambda: ex.extended_media(peer, args.id),
-            "rich-message": lambda: ex.rich_message(peer, args.id),
+            "rich-message": lambda: ex.rich_message(peer, args.id, photos=args.photos),
             "drop-call-history": lambda: ex.drop_call_history(both=args.both),
             "drop-saved": lambda: ex.drop_saved(args.who),
             "read-saved": lambda: ex.read_saved(args.who),
@@ -4556,8 +4558,6 @@ async def cmd_bot(args: argparse.Namespace) -> None:
                 reply_to=args.reply_to, quote=args.quote, ephemeral_to=args.ephemeral_to)
 
         result = await asyncio.to_thread(publish)
-        if blocks:
-            render.note(tgx_rich.BLOCKS_ARE_WRITE_ONLY)
         render.emit({"ok": True, "message_id": result.get("message_id") or args.edit,
                      "chat": chat_id, "as": bot.username,
                      "edited": bool(args.edit), "draft": args.draft})
@@ -5397,6 +5397,7 @@ def build_parser() -> argparse.ArgumentParser:
     m_rm = mx_sub.add_parser("rich-message", help="разбор богатого сообщения по блокам")
     m_rm.add_argument("peer")
     m_rm.add_argument("id", type=int)
+    m_rm.add_argument("--photos", type=Path, help="скачать фотографии документа в новую папку")
 
     m_dch = mx_sub.add_parser("drop-call-history", help="стереть список звонков")
     m_dch.add_argument("--both", action="store_true", help="и у собеседников")

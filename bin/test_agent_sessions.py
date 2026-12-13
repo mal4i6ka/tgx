@@ -50,6 +50,52 @@ class SessionPicker(IsolatedAsyncioTestCase):
         self.assertIsNone(current(self.root))
         self.assertEqual(self.received,[('second','hello')])
 
+    async def test_whole_reply_and_rich_selection_reach_selected_terminal(self):
+        key='d'*16
+        await self.terminal(key,'design')
+        await self.request(pick=key)
+        await self.request(text='проверь',reply_to_message={'message_id':12,'text':'Отчёт\nВторая строка'})
+        await self.request(text='почему?',reply_to_message={'message_id':13,'rich_message':{'blocks':[
+            {'type':'section_heading','text':'Сводка'},
+            {'type':'list','items':[{'blocks':[{'type':'paragraph','text':['Один ',{'type':'bold','text':'пункт'}]}]}]},
+            {'type':'thinking','text':'private'}]}},
+            quote={'text':'','rich_texts':[['Один ',{'type':'bold','text':'пункт'}]],'position':8})
+        first,second=[text for _,text in self.received]
+        self.assertIn('Отчёт\n> Вторая строка',first)
+        self.assertTrue(first.endswith('проверь'))
+        self.assertIn('Сводка',second)
+        self.assertIn('Цитата из сообщения:\n> Один пункт',second)
+        self.assertNotIn('private',second)
+        self.assertTrue(second.endswith('почему?'))
+
+    async def test_missing_parent_and_checklist_item(self):
+        key='e'*16
+        await self.terminal(key,'design')
+        await self.request(pick=key)
+        await self.request(text='продолжи',quote={'text':'фрагмент'})
+        await self.request(text='готово?',reply_to_checklist_task_id=2,
+            reply_to_message={'message_id':7,'checklist':{'title':'План','tasks':[
+                {'id':1,'text':'Разбор','completion_date':10},{'id':2,'text':'Сборка'}]}})
+        first,second=[text for _,text in self.received]
+        self.assertIn('фрагмент',first)
+        self.assertTrue(first.endswith('продолжи'))
+        self.assertIn('[x] Разбор',second)
+        self.assertIn('Цитата из сообщения:\n> Сборка',second)
+
+    async def test_live_step_is_delivered_before_terminal_answer(self):
+        key='f'*16
+        progress=[]
+        async def handle(reader,writer):
+            await reader.readline()
+            for event in [{'delta':'draft'},{'report':'Saved step'},{'delta':''},{'answer':'Done'}]:
+                writer.write(json.dumps(event).encode()+b'\n')
+            writer.close()
+        async with await asyncio.start_unix_server(handle,self.root/(key+'.sock')):
+            (self.root/'shared.id').write_text(key)
+            result,_=await route(None,None,None,dict(message_id=2,text='check'),self.root,progress.append)
+        self.assertEqual(result,'Done')
+        self.assertEqual(progress,['draft',{'report':'Saved step'},''])
+
     async def test_only_owner_can_choose(self):
         q={'from':{'id':7,'is_bot':False},'id':'q','data':'agent:pick:'+'a'*16,
            'message':{'chat':{'id':7,'type':'private'},'message_id':5,'from':{'id':10}}}
