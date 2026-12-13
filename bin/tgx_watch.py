@@ -30,6 +30,9 @@ async def scan_peer(client, db, account, entity, text):
                                (msg.id, *key, msg.id)).rowcount
             if moved and not msg.out:
                 fields = {'peer_id': peer, 'message_id': msg.id}
+                sender = getattr(msg, 'sender', None) or entity
+                if isinstance(sender, types.User) and sender.id == peer and sender.username:
+                    fields['username'] = sender.username
                 if text:
                     fields['text'] = msg.raw_text or ''
                 emit('message', **fields)
@@ -70,7 +73,9 @@ async def scan_new(client, db, account, text):
             if msg:
                 with db:
                     if db.execute('INSERT OR IGNORE INTO dm_seen VALUES(?,?)', (account,u.id)).rowcount:
-                        emit('new_dialog', peer_id=u.id, message_id=msg.id, **({'text':msg.raw_text or ''} if text else {}))
+                        emit('new_dialog', peer_id=u.id, message_id=msg.id,
+                             **({'username':u.username} if u.username else {}),
+                             **({'text':msg.raw_text or ''} if text else {}))
     with db:
         db.executemany('INSERT OR IGNORE INTO dm_seen VALUES(?,?)', baseline)
         db.execute('INSERT OR REPLACE INTO dm_cursor VALUES(?,?)',(account,started-180))

@@ -8,6 +8,42 @@ import tgx_agent as a
 
 
 class Bridge(IsolatedAsyncioTestCase):
+    async def test_menu_edits_only_its_own_message(self):
+        from unittest.mock import AsyncMock
+        api=AsyncMock()
+        api.call.return_value={'message_id':55}
+        db=sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        a.setup(db,33)
+        await a.panel(db,api,33,'menu',a.menu(False))
+        stale=api.call.call_args.args[1]['reply_markup']['inline_keyboard'][0][0]['callback_data']
+        a.setup(db,33)
+        await a.panel(db,api,33,'tasks',None)
+        method,fields=api.call.call_args.args
+        self.assertEqual((method,fields['message_id']),('editMessageText',55))
+        q={'id':'a','data':stale,'from':{'id':33,'is_bot':False},
+           'message':{'message_id':55,'chat':{'id':33,'type':'private'},'from':{'id':77}}}
+        self.assertIsNone(await a.callback(api,q,33,77,db))
+        await a.panel(db,api,33,'running',[])
+        self.assertEqual(api.call.call_args.args[1]['reply_markup']['inline_keyboard'],[])
+        self.assertEqual(sum(c.args[0]=='sendRichMessage' for c in api.call.call_args_list),1)
+    async def test_menu_from_answer_moves_only_panel(self):
+        from unittest.mock import AsyncMock
+        api=AsyncMock()
+        db=sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        a.setup(db,33)
+        api.call.return_value={'message_id':55}
+        await a.panel(db,api,33,'menu',a.menu(False))
+        api.call.return_value={'message_id':101}
+        q={'id':'q','from':{'id':33,'is_bot':False},'data':'agent:start',
+           'message':{'message_id':99,'chat':{'type':'private','id':33},'from':{'id':77}}}
+        msg=await a.callback(api,q,33,77,db)
+        with tempfile.TemporaryDirectory() as tmp:
+            await a.respond(db,api,SimpleNamespace(owner=33),msg,Path(tmp),1)
+        self.assertEqual(db.execute('select mid from panel').fetchone()[0],101)
+        api.call.assert_called_with('deleteMessage',{'chat_id':33,'message_id':55})
+
     def test_private(self):
         msg={'chat':{'id':33,'type':'private'},'from':{'id':33,'is_bot':False}}
         self.assertTrue(a.authorized(msg,33))

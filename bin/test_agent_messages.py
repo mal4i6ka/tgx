@@ -30,7 +30,10 @@ class Messages(unittest.IsolatedAsyncioTestCase):
         calls=api.call.call_args_list
         self.assertEqual(calls[-1].args[0],'sendRichMessage');self.assertEqual(calls[-1].args[1]['rich_message']['markdown'],reply)
         self.assertTrue(calls[-1].args[1]['reply_markup']['inline_keyboard'])
-        self.assertEqual(calls[0].args[1]['draft_id'],calls[-2].args[1]['draft_id'])
+        drafts=[c.args[1] for c in calls if 'draft_id' in c.args[1]]
+        self.assertEqual(drafts[0]['draft_id'],drafts[-1]['draft_id'])
+        self.assertTrue(drafts[0]['text'])
+        self.assertIn(('sendChatAction',{'chat_id':1,'action':'typing'}),[c.args for c in calls])
 
     async def test_only_current_draft_is_stoppable(self):
         api=AsyncMock();draft=Draft(api,1,True)
