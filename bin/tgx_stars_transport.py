@@ -41,10 +41,13 @@ def register(parts):
 class ApiError(RuntimeError):
     def __init__(self, method, code=0, *, expired=False, retry_after=0, refused=False):
         super().__init__(f'Bot API {method}: ' + (f'error {code}' if code else 'no verified response'))
+        self.code = code
         self.temporary = code in (0, 408, 429) or 500 <= code < 600
         self.expired = expired
         self.retry_after = retry_after
         self.refused = refused
+        self.edit_missing = False
+        self.unchanged = False
 
 
 class BotAPI:
@@ -71,8 +74,12 @@ class BotAPI:
                 expired = method == 'answerPreCheckoutQuery' and code == 400 and any(
                     phrase in reason for phrase in ('query is too old', 'query id is invalid', 'query_id_invalid'))
                 delay = (body.get('parameters') or {}).get('retry_after', 0)
-                raise ApiError(method, code, expired=expired, retry_after=delay if type(delay) is int else 0,
-                               refused=code in (400, 401, 403, 404, 429) and status < 500)
+                error = ApiError(method, code, expired=expired, retry_after=delay if type(delay) is int else 0,
+                                 refused=code in (400, 401, 403, 404, 429) and status < 500)
+                if code == 400 and method == 'editMessageText':
+                    error.edit_missing = 'message to edit not found' in reason or "message can't be edited" in reason
+                    error.unchanged = 'message is not modified' in reason
+                raise error
         raise ApiError(method, status if status != 200 else 0)
 
     async def call(self, method, fields, timeout=6):

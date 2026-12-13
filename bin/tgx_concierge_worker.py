@@ -338,6 +338,8 @@ async def cycle(root, settings, make_client, db):
             await dispatch(db, client, peer, mid, text, profile, lambda: authorized(peer, mid, profile),
                            manual=peer in manual, retry=True)
         items = await collect(db, client, known, manual)
+        from tgx_promo import scan as scan_promo
+        await scan_promo(root,db,client,account,event)
 
     # Do not hold the shared tgx session lock while running local inference.
     for peer, mid, profile, history in items:

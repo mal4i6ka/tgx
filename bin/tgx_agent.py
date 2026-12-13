@@ -63,6 +63,7 @@ def report(data):
 def setup(db,owner):
     db.executescript('''CREATE TABLE IF NOT EXISTS bridge(owner INTEGER PRIMARY KEY, cursor INTEGER, session TEXT, work TEXT);
         CREATE TABLE IF NOT EXISTS tasks(mid INTEGER PRIMARY KEY, created INTEGER, status TEXT, prompt TEXT, nonce TEXT);
+        CREATE TABLE IF NOT EXISTS panel(owner INTEGER PRIMARY KEY, mid INTEGER, revision TEXT, digest TEXT);
         CREATE TABLE IF NOT EXISTS task_input(mid INTEGER PRIMARY KEY, expires INTEGER);''')
     with db:
         db.execute('INSERT OR IGNORE INTO bridge VALUES(?,0,?,?)',(owner,str(uuid.uuid4()),str(uuid.uuid4())))
@@ -76,6 +77,9 @@ async def route(db, api, args, msg, root, progress=None):
     mid = msg['message_id']; text = (msg.get('text') or '').strip()
     mode=root/'shared.id'
     sid=current(root)
+    if text=='/monitor':
+        from tgx_monitor import status
+        return status(args.agent_data),[[button('Обновить','monitor'),button('☰ Меню','start')]]
     if text in ('/sessions','/shared','/connect') or 'page' in msg:
         return await sessions(root,msg.get('page',0))
     if 'pick' in msg:
@@ -160,20 +164,29 @@ async def route(db, api, args, msg, root, progress=None):
         return result,None
 
 
-async def callback(api, query, owner, bot):
+async def callback(api, query, owner, bot, db=None):
     source=query.get('message') or {}
     chat=source.get('chat') or {}
-    data=query.get('data','')
+    data=query.get('data') or ''
+    data,_,revision=data.partition('|')
     valid=(payer(query)==owner and chat.get('type')=='private' and chat.get('id')==owner
            and (source.get('from') or {}).get('id')==bot and direct(source)
-           and isinstance(data,str) and re.fullmatch(r'agent:(start|tasks|report|connect|shared|sessions|private|reset|new|compose|page:[0-9]{1,5}|(?:pick|run|cancel):[a-f0-9]{16})',data))
+           and re.fullmatch(r'agent:(start|monitor|tasks|report|connect|shared|sessions|private|reset|new|compose|close|page:[0-9]{1,5}|(?:pick|run|cancel):[a-f0-9]{16})',data))
+    ack={'callback_query_id':query['id']}
+    if valid and db is not None:
+        valid=(not revision and data in ('agent:start','agent:sessions','agent:monitor')) or bool(db.execute(
+            'SELECT 1 FROM panel WHERE owner=? AND mid=? AND revision=?',
+            (owner,source.get('message_id'),revision)).fetchone())
+        if not valid:ack['text']='Меню устарело. Откройте /start.'
+        elif data=='agent:sessions':ack['text']='Обновляю список сессий'
+        elif data.startswith('agent:pick:'):ack['text']='Проверяю подключение'
     try:
-        await api.call('answerCallbackQuery',{'callback_query_id':query['id']},timeout=3)
+        await api.call('answerCallbackQuery',ack,timeout=3)
     except ApiError:
         return None
     if not valid:return None
     action=data[6:]
-    msg={'message_id':source['message_id']}
+    msg={'message_id':source['message_id'],'open_panel':not revision}
     if action.startswith('pick:'):
         msg['pick']=action[5:]
     elif action.startswith('page:'):
@@ -185,10 +198,54 @@ async def callback(api, query, owner, bot):
     return msg
 
 
+async def panel(db,api,owner,text,keys,*,bring_forward=False):
+    import hashlib
+    import json
+    from tgx_rich import rich_payload
+    rows=keys if keys is not None else [[button('☰ Меню','start'),button('🖥 Сессии','sessions')]]
+    if rows:
+        rows=[*rows,[button('Закрыть','close')]]
+    digest=hashlib.sha256(json.dumps([text,rows]).encode()).hexdigest()
+    previous=db.execute('SELECT mid,digest FROM panel WHERE owner=?',(owner,)).fetchone()
+    revision=secrets.token_hex(5)
+    if previous and previous[1]==digest:
+        revision=db.execute('SELECT revision FROM panel WHERE owner=?',(owner,)).fetchone()[0]
+    keyboard=[[dict(b,callback_data=b['callback_data']+'|'+revision) for b in row] for row in rows]
+    fields={'chat_id':owner,'rich_message':rich_payload(markdown=text),
+            'reply_markup':{'inline_keyboard':keyboard}}
+    mid=None
+    if previous and not bring_forward:
+        try:
+            await api.call('editMessageText',{**fields,'message_id':previous[0]})
+            mid=previous[0]
+        except ApiError as exc:
+            if exc.unchanged:return
+            if not exc.edit_missing:raise
+    if mid is None:
+        result=await api.call('sendRichMessage',{**fields,'protect_content':True})
+        mid=result['message_id']
+    with db:
+        db.execute('INSERT OR REPLACE INTO panel VALUES(?,?,?,?)',(owner,mid,revision,digest))
+    if previous and bring_forward and mid!=previous[0]:
+        try:
+            await api.call('deleteMessage',{'chat_id':owner,'message_id':previous[0]})
+        except ApiError:
+            # Old messages may be outside Telegram's deletion window. Their buttons are stale.
+            pass
+
+
 async def respond(db,api,args,msg,root,cursor):
+    if msg.get('text')=='/close':
+        row=db.execute('SELECT mid FROM panel WHERE owner=?',(args.owner,)).fetchone()
+        if row:
+            await api.call('deleteMessage',{'chat_id':args.owner,'message_id':row[0]})
+            with db:db.execute('DELETE FROM panel WHERE owner=?',(args.owner,))
+        return
     text=msg.get('text','')
     shared=bool(current(root))
     if text=='/compose' and not shared:
+        if db.execute('SELECT 1 FROM task_input WHERE expires>?',(int(time.time()),)).fetchone():
+            return
         result=await api.call('sendMessage',{'chat_id':args.owner,'text':'🛠 Опишите задачу одним сообщением. Перед запуском я попрошу подтверждение.',
             'protect_content':True,'reply_markup':{'force_reply':True,'input_field_placeholder':'Описание задачи'}})
         with db:
@@ -200,18 +257,30 @@ async def respond(db,api,args,msg,root,cursor):
         with db:
             prompt=db.execute('DELETE FROM task_input WHERE mid=? RETURNING expires',(parent,)).fetchone()
         if prompt:
+            try:
+                await api.call('deleteMessage',{'chat_id':args.owner,'message_id':parent})
+            except ApiError:
+                pass
             if shared or prompt[0]<=time.time():
-                await send(api,args.owner,'Запрос на создание задачи устарел. Откройте меню.')
+                await panel(db,api,args.owner,'Запрос на создание задачи устарел. Откройте меню.',None)
                 return
             text=msg['text']='/task '+text
     work=msg.get('approval','').startswith('run:')
     generates=work or (not msg.get('approval') and 'pick' not in msg and 'page' not in msg and not text.strip().startswith('/'))
+    if work and not shared:
+        await panel(db,api,args.owner,'## 🛠 Задача\n\nПроверяю подтверждение…',[])
     if generates:
         draft=Draft(api,args.owner,not shared and not work and not args.once)
         reply,keys=await draft.run(route(db,api,args,msg,root,draft.add),cursor)
     else:
         reply,keys=await route(db,api,args,msg,root)
-    await send(api,args.owner,reply,keys)
+    if not generates or (work and (shared or reply.startswith('Подтверждение недействительно'))):
+        await panel(db,api,args.owner,reply,keys,bring_forward=msg.get('open_panel',False) or
+                    ('open_panel' not in msg and text.startswith('/')))
+    else:
+        await send(api,args.owner,reply,keys)
+        if work:
+            await panel(db,api,args.owner,'## Личный помощник\n\nЗадача завершена.',menu(False))
 
 
 async def poll(db,api,args,root):
@@ -222,7 +291,7 @@ async def poll(db,api,args,root):
         # Commit consumption first: never execute the same task again after a crash.
         with db:db.execute('UPDATE bridge SET cursor=?',(uid+1,))
         if 'callback_query' in update:
-            msg=await callback(api,update['callback_query'],args.owner,args.bot_id)
+            msg=await callback(api,update['callback_query'],args.owner,args.bot_id,db)
             if not msg:continue
         else:
             msg=update.get('message') or {}

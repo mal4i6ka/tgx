@@ -21,6 +21,7 @@ def button(label, action, style=None):
 def menu(shared):
     switch = button('🖥 Сессии', 'sessions')
     rows = [[button('📋 Задачи', 'tasks'), button('📊 Заказы', 'report')]]
+    rows.append([button('🔔 Мониторинг','monitor')])
     if shared:
         return rows + [[switch,button('💬 Отдельный чат','private')]]
     return [[button('🛠 Новая задача', 'compose', 'primary')], *rows, [switch, button('Новый диалог', 'reset')]]
@@ -80,6 +81,18 @@ class Draft:
         self.text = (self.text + delta)[-8000:] if delta else ''
         self.changed.set()
 
+    async def typing(self):
+        # Clients without draft rendering still need a visible activity signal.
+        while not self.done.is_set():
+            started = time.monotonic()
+            try:
+                await self.api.call('sendChatAction', {'chat_id':self.owner,'action':'typing'}, timeout=3)
+            except ApiError as exc:
+                if exc.retry_after or not exc.temporary:
+                    return
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.done.wait(), max(0, started+4-time.monotonic()))
+
     async def render(self):
         while not self.done.is_set():
             self.changed.clear()
@@ -91,7 +104,7 @@ class Draft:
                     await self.api.call('sendRichMessageDraft', {**fields,'rich_message':rich}, timeout=3)
                     self.writes += 1
                 else:
-                    await self.api.call('sendMessageDraft', {**fields,'text':''}, timeout=3)
+                    await self.api.call('sendMessageDraft', {**fields,'text':'Готовлю ответ…'}, timeout=3)
             except (ApiError, RichError) as exc:
                 if isinstance(exc, ApiError) and exc.retry_after:
                     return
@@ -127,6 +140,7 @@ class Draft:
 
     async def run(self, coro, cursor):
         render = asyncio.create_task(self.render())
+        typing = asyncio.create_task(self.typing())
         job = asyncio.create_task(coro)
         stop = asyncio.create_task(self.stop_requested(cursor)) if self.stoppable else None
         try:
@@ -141,5 +155,5 @@ class Draft:
             self.done.set()
             self.changed.set()
             if not job.done(): job.cancel()
-            await asyncio.gather(render,job,*([stop] if stop else []),return_exceptions=True)
+            await asyncio.gather(render,typing,job,*([stop] if stop else []),return_exceptions=True)
             if self.writes: print('agent_drafts',self.writes,flush=True)
