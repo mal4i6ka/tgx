@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Карусель из текста · AllCrew Studio</title>
+    <link rel="stylesheet" href="../brand-dna/style.css" />
+    <link rel="stylesheet" href="style.css" />
+    <script src="../brand-dna/telegram.js"></script>
+    <script defer src="../brand-dna/jszip.min.js"></script>
+    <script type="module" src="carousel.js"></script>
+  </head>
+  <body>
+    <header>
+      <strong>AllCrew Studio</strong>
+      <a id="toBrand" href="../brand-dna/">← Brand DNA</a>
+      <span id="saveState" role="status"></span>
+    </header>
+    <main>
+      <section class="editor">
+        <h1>Карусель</h1>
+        <div id="storageError" role="alert"></div>
+        <p id="empty" hidden>Сначала <a href="../brand-dna/">создайте бренд в Brand DNA</a>. Здесь появятся его цвета, шрифты и фотографии.</p>
+        <label id="picker" hidden>Бренд<select id="brand"></select></label>
+        <div id="controls" hidden>
+          <div class="row" id="style"><div id="palette"></div><small id="fonts"></small></div>
+          <div id="compose">
+            <label for="source">Текст карусели</label>
+            <textarea id="source" rows="8" spellcheck="false" placeholder="Начните с заголовка. Отделите основные мысли абзацами, а в конце добавьте вывод."></textarea>
+            <div class="row setup">
+              <label>Слайдов<select id="count">
+                <option value="0">Авто · 3–8</option>
+                <option>3</option><option>4</option><option>5</option>
+                <option>6</option><option>7</option><option>8</option>
+              </select></label>
+              <button id="generate" class="primary">Создать карусель</button>
+            </div>
+            <div id="inputError" role="alert"></div>
+            <button id="cancel" hidden>Отменить и вернуться к слайдам</button>
+          </div>
+          <div id="edit" hidden>
+            <div class="caption">
+              <label for="copy" id="kind"></label>
+              <button id="rewrite">Весь текст</button>
+            </div>
+            <textarea id="copy" rows="5" spellcheck="false"></textarea>
+            <h2>Фото на слайде</h2>
+            <div class="row" id="photos"></div>
+            <small id="noPhotos" hidden>Добавьте фото в профиль Brand DNA, чтобы выбрать его здесь.</small>
+            <div id="problem" role="alert"></div>
+            <button class="primary" id="export">Скачать ZIP</button>
+            <small id="format"></small>
+            <div id="message" role="status"></div>
+          </div>
+          <small class="privacy">Текст и фото остаются в этом браузере. У каждого бренда свой черновик.</small>
+        </div>
+      </section>
+      <section class="result" id="previewArea" hidden aria-label="Предпросмотр">
+        <div class="stage">
+          <div class="caption"><b id="title"></b><span>1080 × 1350</span></div>
+          <canvas id="slide" width="1080" height="1350" aria-label="Макет слайда"></canvas>
+          <nav id="pager" aria-label="Слайды" hidden>
+            <button id="prev" aria-label="Предыдущий слайд">←</button>
+            <div id="pages"></div>
+            <button id="next" aria-label="Следующий слайд">→</button>
+          </nav>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

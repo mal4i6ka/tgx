@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>
+      Палитра из фото и инструкция для ИИ — Brand DNA · AllCrew Studio
+    </title>
+    <meta
+      name="description"
+      content="Извлеките цвета из 1–3 публикаций, проверьте контраст, подберите шрифты и сохраните стиль бренда для работы с ИИ."
+    />
+    <link rel="stylesheet" href="style.css" />
+    <script src="telegram.js"></script>
+    <script defer src="jszip.min.js"></script>
+    <script type="module" src="studio.js"></script>
+  </head>
+  <body>
+    <header>
+      <strong>AllCrew Studio</strong><span>Brand DNA</span>
+      <span id="saveState" role="status"></span>
+      <nav aria-label="Профили брендов">
+        <button id="libraryButton" aria-haspopup="dialog">Мои бренды</button>
+        <button id="newBrand">+ Новый</button>
+        <button id="save" class="primary">Сохранить</button>
+      </nav>
+    </header>
+    <div id="storageError" role="alert"></div>
+    <dialog id="library" aria-labelledby="libraryTitle">
+      <div class="caption">
+        <h2 id="libraryTitle">Мои бренды</h2>
+        <button id="closeLibrary" aria-label="Закрыть">×</button>
+      </div>
+      <p>Профили и фото хранятся только в этом браузере. Очистка данных сайта удалит их.</p>
+      <div id="brandList"></div>
+      <div id="libraryError" role="alert"></div>
+    </dialog>
+    <dialog id="question" aria-labelledby="questionTitle">
+      <form id="answer">
+        <h2 id="questionTitle"></h2>
+        <p id="explanation"></p>
+        <label id="nameField">Новое название<input id="newName" maxlength="55" required pattern=".*\S.*" /></label>
+        <div id="questionError" role="alert"></div>
+        <div class="row">
+          <button type="button" id="cancel">Отмена</button>
+          <button id="confirm" class="primary"></button>
+        </div>
+      </form>
+    </dialog>
+    <main>
+      <section class="editor">
+        <div class="editorTitle">
+          <h1>Стиль бренда</h1>
+          <button id="preview">Карточка ↓</button>
+        </div>
+        <p>
+          Загрузите до трёх публикаций. Мы соберём палитру, а вы уточните роли
+          цветов и шрифты.
+        </p>
+        <label
+          >Название<input id="brand" maxlength="55" value="Forma" required
+        /></label>
+        <label id="drop"
+          >Добавить изображения<input
+            type="file"
+            multiple
+            id="files"
+            accept="image/png,image/jpeg,image/webp"
+          /><small>JPG, PNG или WebP · до 12 МБ каждый</small></label
+        >
+        <div id="sources"></div>
+        <div role="status" id="status"></div>
+        <h2>Цвета</h2>
+        <div id="colors"></div>
+        <p id="contrast"></p>
+        <div class="row">
+          <label>Заголовок<select id="heading"></select></label
+          ><label>Текст<select id="bodyFont"></select></label>
+        </div>
+        <small>Шрифты выбираете вы. По фото их не определяем.</small>
+        <label
+          >Правило для ИИ<textarea id="rule" maxlength="500" rows="3">
+Одна мысль на слайд. Оставлять свободное поле вокруг заголовка. Акцент использовать только для ключевого слова.</textarea>
+        </label>
+        <button id="carousel" class="primary">Создать карусель →</button>
+        <small>Перед переходом сохраним изменения в профиле.</small>
+        <button id="reset">Сбросить к примеру</button>
+      </section>
+      <section class="result" id="result">
+        <div class="caption">
+          <b id="mode">Пример · Forma</b><span>Brand Snapshot</span>
+        </div>
+        <canvas
+          id="card"
+          width="1080"
+          height="1350"
+          aria-label="Карточка стиля бренда"
+        ></canvas>
+        <div class="actions">
+          <button id="png">Скачать PNG</button
+          ><button id="pdf">Сохранить PDF</button
+          ><button id="zip">AI Kit ↓</button>
+        </div>
+        <details>
+          <summary>Что получит нейросеть?</summary>
+          <pre id="prompt"></pre>
+          <button id="copy">Скопировать инструкцию</button>
+        </details>
+        <small
+          >По кнопке «Сохранить» профиль и фото останутся в этом браузере.
+          В AI Kit входят только правила, промпты и настройки, без оригиналов.</small
+        >
+        <div id="message" role="status"></div>
+      </section>
+    </main>
+  </body>
+</html>

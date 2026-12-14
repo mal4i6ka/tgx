@@ -1,0 +1,72 @@
+header { min-height: calc(68px + var(--top)); gap: 24px; }
+a { color: inherit; text-underline-offset: 4px; }
+header a { font-size: 14px; text-decoration: none; }
+a:hover { text-decoration: underline; }
+main { min-height: calc(100svh - 68px - var(--top) - var(--bottom)); }
+main:has(#previewArea[hidden]) { display: block; max-width: 640px; }
+.editor { padding-block: 32px; }
+#storageError:not(:empty), #inputError:not(:empty), #problem:not(:empty) {
+  margin-top: 12px;
+  padding: 10px 12px;
+  background: #f9ede0;
+  font-size: 14px;
+}
+#style { margin: 12px 0 24px; }
+#palette { display: flex; border: 1px solid #23231f22; }
+#palette span { width: 20px; height: 20px; }
+#fonts { margin: 0; }
+textarea { font-weight: 400; line-height: 1.55; }
+.setup { align-items: end; margin-top: 16px; }
+.setup label { margin: 0; flex: 0 0 128px; }
+.setup select { height: 48px; }
+.primary { font-weight: 600; min-height: 48px; flex: 1; }
+#edit .caption { margin: 0; }
+#kind { margin: 0; font-size: 17px; }
+#rewrite, #cancel {
+  font-size: 14px;
+  border: 0;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  background: transparent;
+  padding-inline: 0;
+}
+#photos { gap: 8px; flex-wrap: wrap; }
+#photos button { padding: 3px; font-size: 13px; min-height: 56px; }
+#photos button:first-child { padding: 8px; }
+#photos img { display: block; width: 60px; height: 48px; object-fit: cover; }
+[aria-pressed="true"] { outline: 2px solid currentColor; outline-offset: 1px; }
+#export { margin-top: 24px; width: 100%; }
+#message { color: #962a30; }
+.privacy { margin-top: 24px; border-top: 1px solid #d7d6cf; padding-top: 12px; }
+.result { padding-block: 32px; }
+.stage { position: sticky; top: calc(96px + var(--top)); max-width: min(460px, max(320px, 80svh - 176px)); margin: auto; }
+canvas { width: 100%; touch-action: pan-y pinch-zoom; }
+#pager { margin-top: 16px; justify-content: space-between; gap: 0; }
+#pages { display: flex; justify-content: center; flex: 1; }
+#pager button { background: transparent; border: none; padding: 0; flex: 1; max-width: 44px; }
+#pager button:hover:not(:disabled) { background: #faf9f6; }
+#pager [aria-current="page"], #pager [aria-current="page"]:hover:not(:disabled) { color: #faf9f6; background: #23231f; }
+#pager .danger { text-decoration: underline 2px #962a30; text-underline-offset: 5px; }
+#prev, #next { font-size: 21px; }
+button:disabled { cursor: not-allowed; }
+@media (max-width: 800px) {
+  header { gap: 6px 12px; min-height: calc(54px + var(--top)); }
+  header a { margin-left: auto; font-size: 13px; }
+  #saveState:not(:empty) { width: 100%; }
+  main { display: flex; flex-direction: column; min-height: 0; }
+  .editor, .result { padding-block: 20px; }
+  .stage { max-width: min(100%, 370px); position: static; }
+  .editor:has(#edit:not([hidden])) { display: contents; }
+  .editor:has(#edit:not([hidden])) h1, #controls:has(#edit:not([hidden])) #style { display: none; }
+  main:has(#edit:not([hidden])) #picker { margin: 14px 5%; }
+  main:has(#edit:not([hidden])) #controls { order: 1; padding: 8px 5% 28px; }
+  main:has(#edit:not([hidden])) .stage { width: min(100%, 340px, max(255px, 43svh)); }
+  #pager { margin-top: 8px; }
+  .caption { margin-bottom: 10px; }
+  #copy { height: 110px; }
+  #style { margin-bottom: 12px; }
+  #source { height: 190px; }
+  .row.setup { display: flex; gap: 8px; }
+  .setup label { flex: 0 0 118px; }
+  #generate { font-size: 14px; padding-inline: 5px; }
+}
