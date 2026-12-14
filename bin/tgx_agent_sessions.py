@@ -43,22 +43,22 @@ def current(root):
     return None if key == 'private' else key
 
 
-async def relay(root, key, text=None, progress=None):
+async def relay(root, key, text=None, progress=None, *, ask=None):
     if not KEY.fullmatch(key): raise ConnectionError('invalid session')
     reader, writer = await asyncio.open_unix_connection(root/(key+'.sock'),limit=4*1024*1024)
     try:
         payload=dict(session=key,text=text,ping=text is None,tag=secrets.token_hex(8))
+        if ask is not None: payload['ask']=ask
         writer.write(json.dumps(payload,ensure_ascii=False).encode()+b'\n')
         await writer.drain()
         if text is None:
             return json.loads(await reader.read())
-        async with asyncio.timeout(600):
-            async for line in reader:
-                event=json.loads(line)
-                if 'answer' in event: return event['answer']
-                if progress and 'delta' in event: progress(event['delta'])
-                if progress and 'todos' in event: progress(event['todos'])
-                if progress and event.get('report'): progress({'report':event['report']})
+        while line := await asyncio.wait_for(reader.readline(),600):
+            event=json.loads(line)
+            if 'answer' in event: return event['answer']
+            if progress and 'delta' in event: progress(event['delta'])
+            if progress and 'todos' in event: progress(event['todos'])
+            if progress and event.get('report'): progress({'report':event['report']})
         raise ConnectionError('terminal disconnected')
     finally:
         writer.close()

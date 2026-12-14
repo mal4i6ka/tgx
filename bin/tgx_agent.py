@@ -14,6 +14,7 @@ import uuid
 from tgx_stars_transport import ApiError, credentials, direct, identify, listener_lock, payer
 from tgx_agent_messages import Draft, UPDATES, _reply_prompt, button, menu, send
 from tgx_agent_sessions import EXTENSION, atomic, current, describe, install, relay, sessions
+from tgx_agent_ask import Questions
 
 
 def register(sub, data):
@@ -66,6 +67,7 @@ def setup(db,owner):
     db.executescript('''CREATE TABLE IF NOT EXISTS bridge(owner INTEGER PRIMARY KEY, cursor INTEGER, session TEXT, work TEXT);
         CREATE TABLE IF NOT EXISTS tasks(mid INTEGER PRIMARY KEY, created INTEGER, status TEXT, prompt TEXT, nonce TEXT);
         CREATE TABLE IF NOT EXISTS panel(owner INTEGER PRIMARY KEY, mid INTEGER, revision TEXT, digest TEXT);
+        CREATE TABLE IF NOT EXISTS ask_messages(mid INTEGER PRIMARY KEY, ticket TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS task_input(mid INTEGER PRIMARY KEY, expires INTEGER);''')
     with db:
         db.execute('INSERT OR IGNORE INTO bridge VALUES(?,0,?,?)',(owner,str(uuid.uuid4()),str(uuid.uuid4())))
@@ -285,8 +287,10 @@ async def respond(db,api,args,msg,root,cursor):
             from tgx import make_client
             from tgx_agent_checklist import NativePlan
             native=NativePlan(make_client,args.owner,args.bot_id,args.bot.lstrip('@'))
-        draft=Draft(api,args.owner,not shared and not work and not args.once,native=native)
+        draft=Draft(api,args.owner,not shared and not work and not args.once,native=native,
+                    questions=getattr(args,'questions',None))
         reply,keys=await draft.run(route(db,api,args,msg,root,draft.add),cursor)
+        if shared and not reply: return
     else:
         reply,keys=await route(db,api,args,msg,root)
     if not generates or (work and (shared or reply.startswith('Подтверждение недействительно'))):
@@ -298,6 +302,17 @@ async def respond(db,api,args,msg,root,cursor):
             await panel(db,api,args.owner,'## Личный помощник\n\nЗадача завершена.',menu(False))
 
 
+async def deliver(db,api,args,msg,root,cursor):
+    try:
+        await respond(db,api,args,msg,root,cursor)
+    except ApiError as exc:
+        print('agent_delivery_error',type(exc).__name__,flush=True)
+        if exc.retry_after:await asyncio.sleep(exc.retry_after)
+    except Exception as exc:
+        print('agent_error',type(exc).__name__,flush=True)
+        await send(api,args.owner,'Не удалось обработать запрос. Проверьте состояние агента на Mac. Задачу автоматически не повторяю.')
+
+
 async def poll(db,api,args,root):
     cursor=db.execute('SELECT cursor FROM bridge').fetchone()[0]
     updates=await api.call('getUpdates',{'offset':cursor,'timeout':0 if args.once else 20,'allowed_updates':UPDATES},timeout=28)
@@ -306,6 +321,7 @@ async def poll(db,api,args,root):
         # Commit consumption first: never execute the same task again after a crash.
         with db:db.execute('UPDATE bridge SET cursor=?',(uid+1,))
         if 'callback_query' in update:
+            if await args.questions.handle(update):continue
             msg=await callback(api,update['callback_query'],args.owner,args.bot_id,db)
             if not msg:continue
         else:
@@ -314,14 +330,20 @@ async def poll(db,api,args,root):
             # Native plans and their service updates originate from the owner,
             # but neither is a new prompt for the agent.
             if not any(msg.get(k) for k in ('text','caption','photo','voice','document')):continue
-        try:
-            await respond(db,api,args,msg,root,uid+1)
-        except ApiError as exc:
-            print('agent_delivery_error',type(exc).__name__,flush=True)
-            if exc.retry_after:await asyncio.sleep(exc.retry_after)
-        except Exception as exc:
-            print('agent_error',type(exc).__name__,flush=True)
-            await send(api,args.owner,'Не удалось обработать запрос. Проверьте состояние агента на Mac. Задачу автоматически не повторяю.')
+            if await args.questions.handle(update):continue
+        # Keep exactly one getUpdates consumer while a live terminal is waiting for input.
+        if args.live and args.live.done():
+            await args.live
+            args.live=None
+        prompt = 'pick' not in msg and 'page' not in msg and not (msg.get('text') or '').strip().startswith('/')
+        if args.live and prompt:
+            await args.questions.notice('Запрос ещё выполняется. Дождитесь ответа или вопроса omp.')
+            continue
+        if not args.once and prompt and current(root) and not msg.get('approval'):
+            args.live=asyncio.create_task(deliver(db,api,args,msg,root,uid+1))
+            await asyncio.sleep(0)
+        else:
+            await deliver(db,api,args,msg,root,uid+1)
 
 
 async def run(args):
@@ -333,9 +355,17 @@ async def run(args):
     os.umask(0o077);root=args.agent_data/'agent'/str(bot);(root/'sessions').mkdir(parents=True,exist_ok=True)
     with listener_lock(bot),closing(sqlite3.connect(root/'bridge.sqlite')) as db:
         setup(db,args.owner);print('agent_ready',name,flush=True)
-        while True:
-            try:await poll(db,api,args,root)
-            except ApiError as exc:
-                if not exc.temporary or args.once:raise
-                await asyncio.sleep(max(3,exc.retry_after))
-            if args.once:return
+        args.questions=Questions(db,api,args,root)
+        args.live=None
+        watcher=asyncio.create_task(args.questions.watch())
+        try:
+            while True:
+                try:await poll(db,api,args,root)
+                except ApiError as exc:
+                    if not exc.temporary or args.once:raise
+                    await asyncio.sleep(max(3,exc.retry_after))
+                if args.once:return
+        finally:
+            tasks=[watcher]+([args.live] if args.live else [])
+            for task in tasks:task.cancel()
+            await asyncio.gather(*tasks,return_exceptions=True)

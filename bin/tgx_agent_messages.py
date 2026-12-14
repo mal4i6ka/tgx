@@ -152,7 +152,8 @@ def _checklist(tasks, finished=False):
 
 class Draft:
     """Coalesce token bursts; never block omp stdout on a network call."""
-    def __init__(self, api, owner, stoppable, *, native=None):
+    def __init__(self, api, owner, stoppable, *, native=None, questions=None):
+        self.questions = questions
         self.native = native
         self.pin = None
         self.api = api
@@ -258,7 +259,8 @@ class Draft:
         while not self.done.is_set():
             started = time.monotonic()
             try:
-                await self.api.call('sendChatAction', {'chat_id':self.owner,'action':'typing'}, timeout=3)
+                if not self.questions or not self.questions.active:
+                    await self.api.call('sendChatAction', {'chat_id':self.owner,'action':'typing'}, timeout=3)
             except ApiError as exc:
                 if exc.retry_after or not exc.temporary:
                     return
@@ -268,6 +270,9 @@ class Draft:
     async def render(self):
         while not self.done.is_set():
             self.changed.clear()
+            if self.questions and self.questions.active:
+                await self.changed.wait()
+                continue
             partial = self.text.strip()
             fields = {'chat_id': self.owner, 'draft_id': self.id, 'can_stop': self.stoppable}
             try:

@@ -1,6 +1,6 @@
 // tgx managed Telegram relay, installed with tgx live --install
 import {createServer, type Socket, type Server} from 'node:net';
-import type {ExtensionAPI, ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionAPI, ExtensionContext, ExtensionFormDialogResult} from '@oh-my-pi/pi-coding-agent';
 import {chmodSync, readFileSync, rmSync, writeFileSync, existsSync} from 'node:fs';
 import {basename, join} from 'node:path';
 import {randomBytes} from 'node:crypto';
@@ -13,11 +13,68 @@ export default function relay(pi: ExtensionAPI) {
   const root = global ? JSON.parse(readFileSync(config,'utf8')).root : process.env.TGX_LIVE_ROOT;
   if (typeof root !== 'string' || !root) return;
   const selection = join(root,'shared.id');
-  let pending: {socket: Socket, marker:string, active:boolean} | undefined;
+  let pending: {socket: Socket, marker:string, active:boolean, cancelled?:boolean} | undefined;
+  let question: {id:string, html:string, finish:(result?:ExtensionFormDialogResult)=>void} | undefined;
   let server: Server | undefined;
   let id = '', key = '';
 
+  function selected() {
+    try { return !!key && readFileSync(selection, 'utf8').trim() === key; }
+    catch { return false; }
+  }
+
+  // Delegate to omp's own ask for validation, timeouts, rendering, and tool results.
+  // Only its matching user form is mirrored, never approval dialogs or arbitrary tool arguments.
+  if (process.stdin.isTTY) pi.registerTool({
+    name:'ask', label:'Ask', approval:'read', loadMode:'discoverable', strict:true,
+    description:`Ask the user to fill in one short HTML <form> only for tradeoffs they must decide.
+Use <fieldset><legend>Question</legend><label><input type="radio" name="choice" value="a">Option</label></fieldset>.
+Repeat the same name for one group. Use checkboxes for multiple answers, select for lists, named text inputs or textarea for free text.
+Wrap controls in labels. Put context in paragraphs. No scripts, styles or buttons. Preselect the recommended option with checked/selected.
+Use <booldeck><card name="item">Question?</card></booldeck> for quick yes/no decisions. Use no other fields in a deck.
+The result is JSON by name. Do not request passwords, credentials or secret keys.`,
+    parameters: pi.zod.object({html:pi.zod.string()}),
+    async execute(_call,params,_signal,_update,ctx) {
+      const ui=ctx.toolContext?.ui;
+      if (!ctx.invokeTool) throw new Error('tgx live: native omp ask is unavailable');
+      if (!ui?.formDialog || !selected() || ctx.agent.kind==='sub' || ctx.sessionManager.getSessionId()!==id)
+        return ctx.invokeTool(params);
+      const native=ui.formDialog.bind(ui);
+      const descriptor=Object.getOwnPropertyDescriptor(ui,'formDialog');
+      const restore=()=>{
+        if (Object.getOwnPropertyDescriptor(ui,'formDialog')?.value!==mirror) return;
+        if (descriptor) Object.defineProperty(ui,'formDialog',descriptor);
+        else delete ui.formDialog;
+      };
+      const mirror:typeof native=async (html,options)=>{
+        if (html!==params.html || !selected() || question || options?.signal?.aborted || !options?.onAbandon)
+          return native(html,options);
+        restore();
+        const stop=new AbortController();
+        const signal=options?.signal ? AbortSignal.any([options.signal,stop.signal]) : stop.signal;
+        const token=randomBytes(8).toString('hex');
+        const {promise:remote,resolve:finish}=Promise.withResolvers<ExtensionFormDialogResult|undefined>();
+        question={id:token, html, finish};
+        const turn=pending;
+        const heartbeat=turn && setInterval(()=>turn.socket.write('{"waiting":true}\n'),60000);
+        try {
+          const result=await Promise.race([remote,native(html,{...options,signal})]);
+          if (!result && turn?.active && !options.signal?.aborted) turn.cancelled=true;
+          return result;
+        } finally {
+          clearInterval(heartbeat);
+          if (question?.id===token) question=undefined;
+          stop.abort();
+        }
+      };
+      Object.defineProperty(ui,'formDialog',{configurable:true,writable:true,value:mirror});
+      try { return await ctx.invokeTool(params); }
+      finally { restore(); }
+    }
+  });
+
   function close() {
+    question=undefined;
     pending?.socket.destroy(); pending=undefined;
     server?.close(); server=undefined;
     if (!key) return;
@@ -48,6 +105,18 @@ export default function relay(pi: ExtensionAPI) {
         try {
           const request = JSON.parse(input);
           if (request.session !== tag || key!==tag || ctx.sessionManager.getSessionId() !== session) return socket.destroy();
+          if (request.ask && request.ping) {
+            const q=selected() ? question : undefined;
+            if (request.ask===true)
+              return socket.end(JSON.stringify({question:q && {id:q.id,html:q.html}}));
+            const {id:ticket,data,cancel}=request.ask;
+            if (!q || q.id!==ticket || (!cancel && (!data || typeof data!=='object' || Array.isArray(data))))
+              return socket.end('{"accepted":false}');
+            question=undefined;
+            q.finish(cancel ? undefined : {data});
+            return socket.end('{"accepted":true}');
+          }
+          if (!request.ping && question && selected()) return socket.end('{"answer":"Ответьте на вопрос omp в сообщении с кнопками."}\n');
           if (request.ping) return socket.end(JSON.stringify({session,project:basename(ctx.cwd),title:pi.getSessionName?.() || '',busy:!!pending || !ctx.isIdle()}));
           if (pending || !ctx.isIdle()) return socket.end(JSON.stringify({answer:'Терминал занят. Повторите запрос после ответа.'})+'\n');
           if (typeof request.text !== 'string' || !/^[a-f0-9]{16}$/.test(request.tag)) return socket.destroy();
@@ -108,8 +177,9 @@ export default function relay(pi: ExtensionAPI) {
   });
   pi.on('agent_end', (event,ctx) => {
     if (!pending) return;
-    const {socket,marker} = pending;
+    const {socket,marker,cancelled} = pending;
     pending = undefined;
+    if (cancelled) return socket.end('{"answer":""}\n');
     // Advisory records can follow the answer. Bind to the user turn before
     // the final assistant message, not to the last record in the transcript.
     const index = event.messages.findLastIndex(m => m.role === 'assistant');
