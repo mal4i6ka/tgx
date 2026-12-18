@@ -6,6 +6,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from telethon import errors, functions, types
 
@@ -32,6 +33,7 @@ class OfflineTelegram:
                                      date=date(NOW), username=SOURCE, broadcast=True, access_hash=55)
         self.users, self.posts, self.history = {}, {}, {}
         self.requirements = [types.RequirementToContactEmpty()]
+        self.full = SimpleNamespace(id=CHANNEL, about='', participants_count=876)
         self.after_requirements = None
         self.behavior = 'deliver'
         self.alter_receipt = None
@@ -76,6 +78,8 @@ class OfflineTelegram:
 
     async def __call__(self, req, *, flood_sleep_threshold):
         assert flood_sleep_threshold == 0
+        if isinstance(req, functions.channels.GetFullChannelRequest):
+            return SimpleNamespace(full_chat=self.full)
         if isinstance(req, functions.users.GetRequirementsToContactRequest):
             if self.after_requirements:
                 self.after_requirements()
@@ -131,6 +135,12 @@ class ProspectSendTests(unittest.IsolatedAsyncioTestCase):
             other[key] = self.c[key]
             self.assertEqual((await self.apply(other))['state'], 'duplicate')
         self.assertEqual(len(self.tg.calls), 1)
+
+    async def test_registration_after_discovery_blocks_contact_before_reservation(self):
+        self.tg.full.bot_verification = SimpleNamespace(description=types.TextWithEntities('Регистрация в РКН', []))
+        self.assertEqual((await self.apply())['reason'], 'source_rkn')
+        self.assertFalse(self.tg.calls)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM pitches').fetchone()[0], 0)
 
     async def test_denied_recipients_and_free_access_fail_closed(self):
         user = self.tg.users[self.c['handle']]

@@ -21,7 +21,7 @@ class SessionPicker(IsolatedAsyncioTestCase):
             request = json.loads(await reader.readline())
             self.assertEqual(request['session'], key)
             if request['ping']:
-                result = dict(project=project, session=key, busy=False)
+                result = dict(project=project, session=key, busy=False, supervision=True)
             else:
                 self.received.append((project, request['text']))
                 result = dict(answer=project)
@@ -95,6 +95,45 @@ class SessionPicker(IsolatedAsyncioTestCase):
             result,_=await route(None,None,None,dict(message_id=2,text='check'),self.root,progress.append)
         self.assertEqual(result,'Done')
         self.assertEqual(progress,['draft',{'report':'Saved step'},''])
+
+    async def test_silent_socket_resumes_without_sending_twice(self):
+        from unittest.mock import patch
+        key='e'*16
+        resume=asyncio.Event()
+        updates=[]
+        def receive(event):
+            updates.append(event)
+            if event=={'link':'waiting'}:resume.set()
+        async def handle(reader,writer):
+            self.received.append(await reader.readline())
+            await resume.wait()
+            writer.write(b'{"report":"step"}\n{"answer":"ok"}\n')
+            writer.close()
+        async with await asyncio.start_unix_server(handle,self.root/(key+'.sock')):
+            (self.root/'shared.id').write_text(key)
+            with patch('tgx_agent_sessions.QUIET_SECONDS',.02):
+                answer,_=await asyncio.wait_for(route(None,None,None,dict(message_id=2,text='check'),self.root,receive),2)
+        self.assertEqual(answer,'ok')
+        self.assertEqual(len(self.received),1)
+        self.assertEqual(updates,[{'link':'waiting'},{'link':'live'},{'report':'step'}])
+
+    async def test_watch_toggle_preserves_selection_and_page(self):
+        a,b='a'*16,'b'*16
+        await self.terminal(a,'main')
+        await self.terminal(b,'other')
+        await self.request(pick=a)
+        for verb in ('watch','unwatch'):
+            _,rows=await sessions(self.root)
+            data=next(btn['callback_data'] for row in rows for btn in row if f'{verb}:{b}:' in btn['callback_data'])
+            q={'from':{'id':7,'is_bot':False},'id':'q','data':data,
+               'message':{'chat':{'id':7,'type':'private'},'message_id':5,'from':{'id':10}}}
+            self.assertIsNone(await callback(AsyncMock(),q,8,10))
+            msg=await callback(AsyncMock(),q,7,10)
+            self.assertEqual(msg['page'],0)
+            await route(None,None,None,msg,self.root)
+            self.assertEqual((self.root/('watch-'+b)).exists(),verb=='watch')
+            self.assertEqual(current(self.root),a)
+        self.assertFalse(self.received)
 
     async def test_only_owner_can_choose(self):
         q={'from':{'id':7,'is_bot':False},'id':'q','data':'agent:pick:'+'a'*16,

@@ -13,7 +13,7 @@ import uuid
 
 from tgx_stars_transport import ApiError, credentials, direct, identify, listener_lock, payer
 from tgx_agent_messages import Draft, UPDATES, _reply_prompt, button, menu, send
-from tgx_agent_sessions import EXTENSION, atomic, current, describe, install, relay, sessions
+from tgx_agent_sessions import EXTENSION, atomic, current, describe, install, relay, sessions, supervise
 from tgx_agent_ask import Questions
 
 
@@ -67,8 +67,15 @@ def setup(db,owner):
     db.executescript('''CREATE TABLE IF NOT EXISTS bridge(owner INTEGER PRIMARY KEY, cursor INTEGER, session TEXT, work TEXT);
         CREATE TABLE IF NOT EXISTS tasks(mid INTEGER PRIMARY KEY, created INTEGER, status TEXT, prompt TEXT, nonce TEXT);
         CREATE TABLE IF NOT EXISTS panel(owner INTEGER PRIMARY KEY, mid INTEGER, revision TEXT, digest TEXT);
-        CREATE TABLE IF NOT EXISTS ask_messages(mid INTEGER PRIMARY KEY, ticket TEXT UNIQUE);
+        CREATE TABLE IF NOT EXISTS ask_messages(mid INTEGER PRIMARY KEY, ticket TEXT UNIQUE,
+            opened INTEGER NOT NULL DEFAULT 0, reminded INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS ask_finals(ticket TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS task_input(mid INTEGER PRIMARY KEY, expires INTEGER);''')
+    # Keep the original message IDs so old replies remain recognisable.
+    columns={r[1] for r in db.execute('PRAGMA table_info(ask_messages)')}
+    for name in ('opened','reminded'):
+        if name not in columns:
+            db.execute(f'ALTER TABLE ask_messages ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0')
     with db:
         db.execute('INSERT OR IGNORE INTO bridge VALUES(?,0,?,?)',(owner,str(uuid.uuid4()),str(uuid.uuid4())))
         if db.execute('SELECT count(*) FROM bridge').fetchone()[0]!=1:raise ValueError('Другой владелец моста')
@@ -81,9 +88,19 @@ async def route(db, api, args, msg, root, progress=None):
     mid = msg['message_id']; text = (msg.get('text') or '').strip()
     mode=root/'shared.id'
     sid=current(root)
-    if text=='/monitor':
+    if text=='/questions':
+        return args.questions.status(),[[button('Обновить','questions'),button('Сессии','sessions')]]
+    if text in ('/monitor','/report'):
+        from tgx_mini import on_request
+        note=await on_request(args.agent_data,ledger=text=='/report')
+        if text=='/report':
+            return note+report(args.agent_data),None
         from tgx_monitor import status
-        return status(args.agent_data),[[button('Обновить','monitor'),button('☰ Меню','start')]]
+        return note+status(args.agent_data)+'\n\n'+args.questions.status(),[[button('Обновить','monitor'),button('Сессии','sessions'),button('☰ Меню','start')]]
+    if 'watch' in msg:
+        result=await supervise(root,msg['watch'],msg['enable'])
+        body,rows=await sessions(root,msg['page'])
+        return body+'\n\n'+result,rows
     if text in ('/sessions','/shared','/connect') or 'page' in msg:
         return await sessions(root,msg.get('page',0))
     if 'pick' in msg:
@@ -110,6 +127,7 @@ async def route(db, api, args, msg, root, progress=None):
             try:
                 return await relay(root,sid,_reply_prompt(msg,text),progress),None
             except (OSError,ValueError,asyncio.TimeoutError):
+                if progress: progress({'link':'interrupted'})
                 return 'Связь с терминалом потеряна. Проверьте результат до повтора.',[[button('Сессии','sessions')]]
     if text in ('/start','/help'):
         status='💬 Отдельный чат без инструментов'
@@ -118,7 +136,6 @@ async def route(db, api, args, msg, root, progress=None):
             status='🖥 '+info[0].replace('`','') if info else 'Терминал недоступен'
         return (f'## Личный помощник\n\n**{status}**\n\nНапишите вопрос или пришлите фото, документ или голосовое.'
                 '\n\nВ отдельном чате используйте `/task текст` для работы с инструментами. Задача начнётся после подтверждения.'),menu(bool(sid))
-    if text=='/report':return report(args.agent_data),None
     if text=='/new':
         with db:
             db.execute('DELETE FROM task_input')
@@ -180,7 +197,7 @@ async def callback(api, query, owner, bot, db=None):
     data,_,revision=data.partition('|')
     valid=(payer(query)==owner and chat.get('type')=='private' and chat.get('id')==owner
            and (source.get('from') or {}).get('id')==bot and direct(source)
-           and re.fullmatch(r'agent:(start|monitor|tasks|report|connect|shared|sessions|private|reset|new|compose|close|page:[0-9]{1,5}|(?:pick|run|cancel):[a-f0-9]{16})',data))
+           and re.fullmatch(r'agent:(start|monitor|questions|tasks|report|connect|shared|sessions|private|reset|new|compose|close|page:[0-9]{1,5}|(?:un)?watch:[a-f0-9]{16}:[0-9]{1,5}|(?:pick|run|cancel):[a-f0-9]{16})',data))
     ack={'callback_query_id':query['id']}
     if valid and db is not None:
         valid=(not revision and data in ('agent:start','agent:sessions','agent:monitor')) or bool(db.execute(
@@ -198,6 +215,9 @@ async def callback(api, query, owner, bot, db=None):
     msg={'message_id':source['message_id'],'open_panel':not revision}
     if action.startswith('pick:'):
         msg['pick']=action[5:]
+    elif action.startswith(('watch:','unwatch:')):
+        verb,key,page=action.split(':')
+        msg.update(watch=key,enable=verb=='watch',page=int(page))
     elif action.startswith('page:'):
         msg['page']=int(action[5:])
     elif ':' in action:
@@ -354,7 +374,10 @@ async def run(args):
     if (await api.call('getWebhookInfo',{})).get('url')!='':raise SystemExit('Нужен отдельный бот без webhook')
     os.umask(0o077);root=args.agent_data/'agent'/str(bot);(root/'sessions').mkdir(parents=True,exist_ok=True)
     with listener_lock(bot),closing(sqlite3.connect(root/'bridge.sqlite')) as db:
-        setup(db,args.owner);print('agent_ready',name,flush=True)
+        setup(db,args.owner)
+        api.exports=root/'exports'
+        api.exports.mkdir(mode=0o700,exist_ok=True)
+        print('agent_ready',name,flush=True)
         args.questions=Questions(db,api,args,root)
         args.live=None
         watcher=asyncio.create_task(args.questions.watch())

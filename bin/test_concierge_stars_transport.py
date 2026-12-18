@@ -35,7 +35,7 @@ class Server:
         if method == 'getMe': return BOT
         if method == 'getWebhookInfo': return {'url':''}
         if method == 'getUpdates': return [u for u in self.updates if u['update_id'] >= fields['offset']]
-        if method == 'sendMessage': return {'message_id':91,'chat':CHAT}
+        if method in ('sendMessage','sendPhoto'): return {'message_id':91,'chat':CHAT}
         if method == 'sendInvoice':
             return {'chat':CHAT,'from':BOT,'message_id':78,'invoice':{'currency':'XTR','total_amount':N}}
         if method in ('answerPreCheckoutQuery', 'refundStarPayment'): return True
@@ -59,6 +59,68 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
 
     def enter_patch(self, patcher):
         value = patcher.start(); self.addCleanup(patcher.stop); return value
+
+    async def test_voice_only_for_direct_private_messages_and_never_twice(self):
+        voice = {'file_id': 'fixture-note', 'duration': 6}
+        hook = AsyncMock(return_value=None)
+        note = self.msg(3, voice=voice)
+        self.api.updates = [self.msg(1, voice=voice, forward_origin={'type':'user'}),
+                            self.msg(2, voice=voice, chat={'id':-42,'type':'group'}),
+                            note, self.query(4)]
+        await t.poll(self.db,self.api,A,B,NAME,CONTACT,True,store_voice=hook)
+        await t.process(self.db,self.api,A,B,NAME,CONTACT,note,store_voice=hook)
+        hook.assert_awaited_once_with(U, voice)
+        self.assertTrue(self.api.sent('answerPreCheckoutQuery')[0]['ok'])
+        self.assertFalse(self.api.sent('sendMessage'))
+
+    async def test_private_photo_only_once(self):
+        photos = [{'file_id':'private'}]
+        accept = AsyncMock(return_value=None)
+        note = self.msg(3, photo=photos)
+        self.api.updates = [self.msg(1,photo=photos,forward_origin={'type':'user'}),
+                            self.msg(2,photo=photos,chat={'id':-42,'type':'group'}),note,
+                            self.msg(4,photo=photos,chat={'id':-1,'type':'channel'})]
+        await t.poll(self.db,self.api,A,B,NAME,CONTACT,True,store_photo=accept)
+        await t.process(self.db,self.api,A,B,NAME,CONTACT,note,store_photo=accept)
+        accept.assert_awaited_once_with(U,photos)
+        self.assertFalse(self.api.sent('sendPhoto'))
+
+    def test_preview_preserves_jpeg_caption_and_buttons(self):
+        from email.parser import BytesParser
+        from email.policy import default
+        photo = b'\xff\xd8\xff\r\n\x00\x01\xff\xd9'
+        buttons = {'inline_keyboard':[[{'text':'Открыть','web_app':{'url':'https://example.org/'}}]]}
+        body,ctype = t._media_form(dict(chat_id=U,photo=photo,caption='Тест',reply_markup=buttons),'photo')
+        msg = BytesParser(policy=default).parsebytes(f'Content-Type: {ctype}\r\n\r\n'.encode()+body)
+        parts = {p.get_param('name',header='content-disposition'):p.get_payload(decode=True) for p in msg.iter_parts()}
+        self.assertEqual(parts['photo'],photo)
+        self.assertEqual(parts['caption'].decode(),'Тест')
+        self.assertEqual(json.loads(parts['reply_markup']),buttons)
+        self.assertEqual(parts['chat_id'],str(U).encode())
+
+    def test_document_sent_as_binary_zip(self):
+        from email.parser import BytesParser
+        from email.policy import default
+        data=b'PK\x03\x04\x00\xff\r\n'
+        body,ctype=t._media_form(dict(chat_id=U,document=data,caption='PNG'),'document')
+        msg=BytesParser(policy=default).parsebytes(f'Content-Type: {ctype}\r\n\r\n'.encode()+body)
+        part, = [p for p in msg.iter_parts() if p.get_param('name',header='content-disposition')=='document']
+        self.assertEqual(part.get_filename(),'Studio.zip')
+        self.assertEqual(part.get_payload(decode=True),data)
+
+    async def test_checkout_click_from_original_private_message_only(self):
+        from unittest.mock import Mock
+        checkout=Mock()
+        checkout.click.return_value='OK'
+        for uid,change in enumerate(({'chat':{'id':-1,'type':'group'}},{'from':BUYER},
+                                     {'forward_origin':{'type':'user'}},{'chat':{'id':A,'type':'private'}},{}),1):
+            message={'message_id':11,'from':BOT,'chat':CHAT,**change}
+            update={'update_id':uid,'callback_query':{'id':str(uid),'from':BUYER,'message':message,'data':'pay'}}
+            self.api.replies['answerCallbackQuery']=[True]
+            for _ in range(2):
+                await t.process(self.db,self.api,A,B,NAME,CONTACT,update,checkout=checkout)
+        checkout.click.assert_called_once_with(U,11,'pay')
+        self.assertEqual(len(self.api.sent('answerCallbackQuery')),5)
 
     def query(self, uid=41, **fields):
         return {'update_id':uid, 'pre_checkout_query':{'id':'q-fixture','from':BUYER,**self.fields,**fields}}
@@ -97,6 +159,40 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((one['chat_id'],one['currency'],one['prices'][0]['amount'],one['payload']),
                          (U,'XTR',N,self.fields['invoice_payload']))
         self.assertTrue(one['protect_content'] and one['start_parameter'])
+
+    async def test_native_link_binds_one_payer_and_cannot_be_reissued_as_chat(self):
+        url = 'https://t.me/$Test_9-1'
+        self.api.replies['createInvoiceLink'] = [url]
+        args = self.db, self.api, A, B, ORDER
+        await t.invoice(*args, link=True)
+        t.ensure(self.db)
+        self.assertTrue((await t.invoice(*args, link=True))['reused'])
+        with self.assertRaises(ValueError):
+            await t.invoice(*args)
+        self.assertEqual(self.api.sent('sendInvoice'), [])
+        fields, = self.api.sent('createInvoiceLink')
+        self.assertNotIn('chat_id', fields)
+        self.assertEqual((fields['payload'],fields['currency'],fields['prices'][0]['amount']),
+                         (self.fields['invoice_payload'],'XTR',N))
+        self.assertEqual(t.invoice_receipt(self.db,A,B,ORDER)[1], url)
+        await self.step(self.query(40, **{'from': {'id': U+1, 'is_bot': False}, 'id':'other'}))
+        self.assertFalse(self.api.sent('answerPreCheckoutQuery')[-1]['ok'])
+        await self.paid()
+        with self.assertRaises(ValueError):
+            await t.invoice(*args, link=True)
+        await self.step(self.msg(43, **self.service(refund=True)))
+        self.assertEqual(self.state(), 'refunded')
+
+    async def test_ambiguous_link_never_becomes_a_second_invoice(self):
+        self.api.replies['createInvoiceLink'] = ['https://t.me.example.org/$bad']
+        args = self.db, self.api, A, B, ORDER
+        with self.assertRaisesRegex(RuntimeError, 'mismatch'):
+            await t.invoice(*args, link=True)
+        for link in [True, False]:
+            with self.assertRaisesRegex(RuntimeError, 'unknown'):
+                await t.invoice(*args, link=link)
+        self.assertEqual(len(self.api.sent('createInvoiceLink')),1)
+        self.assertFalse(self.api.sent('sendInvoice'))
 
     async def test_lost_invoice_receipt_blocks_another_send(self):
         self.api.replies['sendInvoice'] = [t.ApiError('sendInvoice')]

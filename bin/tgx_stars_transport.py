@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import sys
 import time
@@ -50,6 +51,26 @@ class ApiError(RuntimeError):
         self.unchanged = False
 
 
+def _media_form(fields, media):
+    boundary = secrets.token_hex(24)
+    chunks = []
+    for name in ('chat_id','parse_mode','caption','reply_markup',media):
+        if name not in fields:
+            continue
+        value = fields[name]
+        chunks.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"'.encode())
+        if name == media:
+            info = (b'; filename="series.jpg"\r\nContent-Type: image/jpeg\r\n\r\n' if media=='photo'
+                    else b'; filename="Studio.zip"\r\nContent-Type: application/zip\r\n\r\n')
+            chunks.extend([info,value])
+        else:
+            text = json.dumps(value, ensure_ascii=False) if name == 'reply_markup' else str(value)
+            chunks.extend([b'\r\n\r\n',text.encode()])
+        chunks.append(b'\r\n')
+    chunks.append(f'--{boundary}--\r\n'.encode())
+    return b''.join(chunks), 'multipart/form-data; boundary='+boundary
+
+
 class BotAPI:
     def __init__(self, token):
         self._token = token
@@ -58,8 +79,14 @@ class BotAPI:
         # No redirects, no URL-bearing exceptions, no transparent POST retries.
         try:
             with closing(HTTPSConnection('api.telegram.org', timeout=timeout, context=tgx_net.context())) as conn:
-                conn.request('POST', '/bot' + self._token + '/' + method, json.dumps(fields).encode(),
-                             {'Content-Type': 'application/json'})
+                media = {'sendPhoto':'photo', 'sendDocument':'document'}.get(method)
+                if method in ('sendRichMessage','editMessageText') and getattr(fields, 'uploads', None):
+                    payload, mime = fields.multipart()
+                elif media and isinstance(fields.get(media), bytes):
+                    payload, mime = _media_form(fields,media)
+                else:
+                    payload, mime = json.dumps(fields).encode(), 'application/json'
+                conn.request('POST', '/bot' + self._token + '/' + method, payload, {'Content-Type': mime})
                 response = conn.getresponse()
                 status = response.status
                 body = json.loads(response.read())
@@ -81,6 +108,24 @@ class BotAPI:
                     error.unchanged = 'message is not modified' in reason
                 raise error
         raise ApiError(method, status if status != 200 else 0)
+
+    async def voice_bytes(self, file_id, limit):
+        import io
+        from tgx_agent_media import MediaError, _download
+
+        info = await self.call('getFile', {'file_id': file_id})
+        path = info.get('file_path') if isinstance(info, dict) else None
+        if not isinstance(path, str) or not re.fullmatch(r'(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*', path):
+            raise MediaError('Invalid Telegram voice path')
+        size = info.get('file_size')
+        if not positive(size) or size > limit:
+            raise MediaError('Invalid Telegram voice size')
+        with io.BytesIO() as target:
+            try:
+                await asyncio.wait_for(asyncio.to_thread(_download, self._token, path, target, size), 25)
+            except (HTTPException, OSError, ValueError):
+                raise MediaError('Voice download unavailable') from None
+            return target.getvalue()
 
     async def call(self, method, fields, timeout=6):
         try:
@@ -114,18 +159,30 @@ async def identify(api, bot, username):
 def ensure(db):
     db.executescript('''CREATE TABLE IF NOT EXISTS stars_invoice_sends(
         account INTEGER, bot INTEGER, order_id TEXT, message_id INTEGER, PRIMARY KEY(account,bot,order_id));
+        CREATE TABLE IF NOT EXISTS stars_invoice_links(
+            account INTEGER, bot INTEGER, order_id TEXT, url TEXT NOT NULL, PRIMARY KEY(account,bot,order_id));
         CREATE TABLE IF NOT EXISTS stars_bot_cursor(bot INTEGER PRIMARY KEY, next_id INTEGER NOT NULL, at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS stars_bot_events(bot INTEGER, update_id INTEGER, kind TEXT NOT NULL,
         status TEXT NOT NULL, chat_id INTEGER, message_id INTEGER, at INTEGER NOT NULL, PRIMARY KEY(bot,update_id,at));''')
 
 
-async def invoice(db, api, account, bot, order_id):
+def invoice_receipt(db, account, bot, order_id):
+    return db.execute('''SELECT s.message_id,l.url FROM stars_invoice_sends s
+        LEFT JOIN stars_invoice_links l USING(account,bot,order_id)
+        WHERE s.account=? AND s.bot=? AND s.order_id=?''', (account,bot,order_id)).fetchone()
+
+
+async def invoice(db, api, account, bot, order_id, *, link=False):
     key = (account, bot, order_id)
     with db:
         db.execute('BEGIN IMMEDIATE')
         order = ledger.get(db, account, bot, order_id)
         peer, stars = order['peer'], order['stars']
-        sent = db.execute('SELECT message_id FROM stars_invoice_sends WHERE account=? AND bot=? AND order_id=?', key).fetchone()
+        sent = invoice_receipt(db, *key)
+        if sent and sent[1] is not None:
+            if not link or order['state'] != 'open':
+                raise ValueError('This order already has a Mini App invoice')
+            return {'status': 'invoice_link', 'order_id': order_id, 'reused': True}
         if sent and sent[0] is None:
             raise RuntimeError('Invoice delivery unknown or in progress; reconcile manually, do not resend')
         if not sent:
@@ -133,11 +190,13 @@ async def invoice(db, api, account, bot, order_id):
                 raise ValueError('Only an open order can be invoiced')
             db.execute('INSERT INTO stars_invoice_sends VALUES (?,?,?,NULL)', key)
     if not sent:
-        fields = {'chat_id': peer, 'title': order['title'], 'description': 'Оплата заказа: ' + order['title'],
+        fields = {'title': order['title'], 'description': 'Оплата заказа: ' + order['title'],
                   'payload': order['payload'], 'provider_token': '', 'currency': 'XTR',
-                  'prices': [{'label': order['title'], 'amount': stars}], 'start_parameter': 'order', 'protect_content': True}
+                  'prices': [{'label': order['title'], 'amount': stars}]}
+        if not link:
+            fields.update(chat_id=peer, start_parameter='order', protect_content=True)
         try:
-            msg = await api.call('sendInvoice', fields)
+            msg = await api.call('createInvoiceLink' if link else 'sendInvoice', fields)
         except ApiError as exc:
             # Only an explicit Telegram refusal proves this attempt did not send.
             if exc.refused:
@@ -145,6 +204,14 @@ async def invoice(db, api, account, bot, order_id):
                     db.execute('DELETE FROM stars_invoice_sends WHERE account=? AND bot=? AND order_id=? AND message_id IS NULL', key)
                 raise
             raise RuntimeError('Invoice delivery unknown; reconcile manually, do not resend') from None
+        if link:
+            # Keep the shared send reservation. No chat send can race a link or
+            # an uncertain Bot API response. Never emit the payment URL to CLI logs.
+            if not isinstance(msg, str) or not re.fullmatch(r'https://t\.me/(?:\$|invoice/)[\w=-]{1,512}', msg, re.ASCII):
+                raise RuntimeError('Invoice link receipt mismatch; reconcile manually, do not resend')
+            with db:
+                db.execute('INSERT INTO stars_invoice_links VALUES (?,?,?,?)', (*key, msg))
+            return {'status': 'invoice_link', 'order_id': order_id, 'reused': False}
         inv = msg.get('invoice') if isinstance(msg, dict) else None
         if not (isinstance(msg, dict) and positive(msg.get('message_id')) and
                 (msg.get('chat') or {}).get('type') == 'private' and msg['chat'].get('id') == peer and
@@ -239,7 +306,7 @@ def record(db, bot, uid, kind, status, chat=None, mid=None, *, at=None):
         worker.event('stars_' + status, bot_id=bot, update_id=uid)
 
 
-async def process(db, api, account, bot, username, support, update, tools=()):
+async def process(db, api, account, bot, username, support, update, tools=(), *, store_view=None, store_voice=None, store_photo=None, checkout=None):
     uid = update['update_id']
     seen = db.execute('''SELECT status,kind,chat_id,message_id,at FROM stars_bot_events
                          WHERE bot=? AND update_id=? AND at>=? ORDER BY at DESC LIMIT 1''',
@@ -255,6 +322,7 @@ async def process(db, api, account, bot, username, support, update, tools=()):
             record(db, bot, uid, 'pre_checkout_query', 'invalid_payment'); return
         approved = bool(who and direct(q) and payment_fields(q) and q['currency'] == 'XTR'
                         and ('chat' not in q or q['chat'] == {'type':'private','id':who})
+                        and (not checkout or checkout.available(who,q['invoice_payload']))
                         and ledger.checkout(db, account, bot, who, q['invoice_payload'], q['currency'], q['total_amount'], qid))
         fields = {'pre_checkout_query_id':qid, 'ok':approved}
         if not approved:
@@ -269,6 +337,25 @@ async def process(db, api, account, bot, username, support, update, tools=()):
             # release the ledger reservation on the strength of this generic 400.
             status = 'expired_or_already_answered'
         record(db, bot, uid, 'pre_checkout_query', status, who)
+        return
+    callback = update.get('callback_query')
+    if checkout and isinstance(callback,dict):
+        who, query = payer(callback), callback.get('id')
+        msg = callback.get('message') or {}
+        chat = msg.get('chat') or {}
+        sender = msg.get('from') or {}
+        mid = msg.get('message_id')
+        text = 'Откройте кнопку в личном чате с ботом.'
+        if (isinstance(query,str) and query and who and direct(callback) and direct(msg)
+                and chat.get('type')=='private' and chat.get('id')==who and positive(mid)
+                and sender.get('id')==bot and sender.get('is_bot') is True and isinstance(callback.get('data'),str)):
+            text = checkout.click(who,mid,callback['data'])
+        record(db,bot,uid,'store_button','processed',who,mid)
+        if isinstance(query,str) and query:
+            try:
+                await api.call('answerCallbackQuery',{'callback_query_id':query,'text':text},timeout=3)
+            except ApiError:
+                pass  # A stale spinner must not replay a checkout.
         return
     msg = update.get('message')
     if not isinstance(msg, dict):
@@ -294,12 +381,31 @@ async def process(db, api, account, bot, username, support, update, tools=()):
             status = apply(db, account, bot, cid, p['invoice_payload'], p['currency'], p['total_amount'],
                            p['telegram_payment_charge_id'])
         record(db, bot, uid, payment, status, cid, mid); return
+    photo = store_photo and private and isinstance(msg.get('photo'), list) and msg['photo']
+    if photo or (store_voice and private and isinstance(msg.get('voice'), dict)):
+        kind = 'photo' if photo else 'voice'
+        at = int(time.time())
+        record(db, bot, uid, kind, 'command_delivery_pending', cid, mid, at=at)
+        try:
+            rejection = await store_photo(who, photo) if photo else await store_voice(who, msg['voice'])
+            status = 'accepted'
+            if rejection:
+                await api.call('sendMessage', {'chat_id': who, 'text': rejection}, timeout=3)
+                status = 'declined'
+        except (ApiError, ValueError):
+            status = 'command_delivery_unknown'
+        record(db, bot, uid, kind, status, cid, mid, at=at)
+        return
     text = msg.get('text')
     from tgx_stars_portal import button_command, view
     from tgx_stars_tools import CATALOG, INVOICE, launch, picker, selected
     result_view=None
     kind='message'
-    if tools and private:
+    if store_view and private and isinstance(text, str):
+        result_view = store_view(db, who, text)
+        if result_view:
+            kind = 'store'
+    if tools and private and not result_view:
         if 'users_shared' in msg:
             result_view=selected(db,account,bot,who,tools,msg['users_shared'],username)
             if result_view:kind='buyer_selected'
@@ -326,13 +432,14 @@ async def process(db, api, account, bot, username, support, update, tools=()):
                 kind=cmd[1:];result_view=reply,buttons
     if result_view is not None:
         reply,buttons=result_view
+        markup = buttons if kind == 'store' and store_view else {
+            'keyboard': [[v if isinstance(v,dict) else {'text':v} for v in row] for row in buttons],
+            'resize_keyboard': True, 'is_persistent': True}
         at=int(time.time())
         record(db,bot,uid,kind,'command_delivery_pending',cid,mid,at=at)
         try:
             result=await api.call('sendMessage',{'chat_id':who,'text':reply,'parse_mode':'HTML',
-                'link_preview_options':{'is_disabled':True},
-                'reply_markup':{'keyboard':[[v if isinstance(v,dict) else {'text':v} for v in row] for row in buttons],
-                                'resize_keyboard':True,'is_persistent':True}},timeout=3)
+                'link_preview_options':{'is_disabled':True},'reply_markup':markup},timeout=3)
             delivered=isinstance(result,dict) and positive(result.get('message_id')) and (result.get('chat') or {}).get('id')==who
         except ApiError: delivered=False
         record(db,bot,uid,kind,'replied' if delivered else 'command_delivery_unknown',cid,mid,at=at)
@@ -340,7 +447,7 @@ async def process(db, api, account, bot, username, support, update, tools=()):
     record(db, bot, uid, 'message', 'unhandled', cid, mid)
 
 
-async def poll(db, api, account, bot, username, support, once, tools=()):
+async def poll(db, api, account, bot, username, support, once, tools=(), *, store_view=None, store_voice=None, store_photo=None, checkout=None):
     row = db.execute('SELECT next_id, at FROM stars_bot_cursor WHERE bot=?',(bot,)).fetchone()
     # Telegram drops queued updates after 24h; after a week IDs may restart lower.
     offset = row[0] if row and time.time() - row[1] < 86400 else 0
@@ -355,7 +462,9 @@ async def poll(db, api, account, bot, username, support, once, tools=()):
     # Keep relative payment order, but submit those short-deadline calls first.
     updates.sort(key=lambda u: not ('pre_checkout_query' in u or
                  any(k in (u.get('message') or {}) for k in ('successful_payment','refunded_payment'))))
-    results = await asyncio.gather(*(process(db, api, account, bot, username, support, u, tools) for u in updates), return_exceptions=True)
+    results = await asyncio.gather(*(process(db, api, account, bot, username, support, u, tools,
+                                             store_view=store_view, store_voice=store_voice, store_photo=store_photo, checkout=checkout)
+                                     for u in updates), return_exceptions=True)
     for result in results:
         if isinstance(result, BaseException): raise result
     with db:

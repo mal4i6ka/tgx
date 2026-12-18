@@ -1,12 +1,14 @@
-"""One selected terminal's live ask. No model calls, no saved form data."""
+"""Private questions from the active and explicitly supervised terminals."""
 import asyncio
 from contextlib import suppress
 from html.parser import HTMLParser
 import math
 import re
 import secrets
+import time
 
-from tgx_agent_sessions import KEY, current, relay
+from tgx_agent_messages import send
+from tgx_agent_sessions import KEY, current, relay, supervised, watching
 from tgx_stars_transport import ApiError, direct, payer
 
 
@@ -129,6 +131,10 @@ class Form(HTMLParser):
 class Question:
     def __init__(self, key, item):
         self.key, self.id, self.mid = key, item['id'], None
+        self.label = ''
+        self.background = False
+        self.opened = int(time.time())
+        self.reminded = False
         self.focus = None
         self.revision = secrets.token_hex(5)
         self.actions = []
@@ -140,7 +146,8 @@ class Question:
             self.form = None
 
     def render(self):
-        rows, lines, self.actions = [], ['Вопрос от omp', ''], []
+        header = 'Под присмотром' if self.background else 'Вопрос от omp'
+        rows, lines, self.actions = [], [header+(' · '+self.label if self.label else ''), ''], []
         def button(label, action, style=None):
             self.actions.append(action)
             b = dict(text=label[:60],callback_data=f'ask:{self.id}:{self.revision}:{len(self.actions)-1}')
@@ -170,13 +177,15 @@ class Question:
                             lines.append(f'{name}: {v}')
             if self.focus:
                 lines.append('\nНапишите ответ на это сообщение: '+self.focus)
+            elif self.background:
+                lines.append('\nВыберите вариант или ответьте именно на это сообщение. Затем нажмите «Отправить».')
             else:
                 lines.append('\nВыберите вариант или ответьте текстом. Затем нажмите «Отправить».')
             if len(rows)>90 or len('\n'.join(lines).encode('utf-16-le'))>7600:
                 self.form = None
                 return self.render()
         else:
-            lines.append('Вопрос требует просмотра в терминале. Откройте выбранную сессию omp на Mac.')
+            lines.append('Вопрос требует просмотра в терминале. Откройте эту сессию omp на Mac.')
         if self.closed:
             lines[-1] = '\n'+self.closed
             rows=[]
@@ -203,8 +212,29 @@ class Question:
 class Questions:
     def __init__(self, db, api, args, root):
         self.db, self.api, self.args, self.root = db, api, args, root
-        self.active = None
+        self.open = {}
+        self.unavailable = set()
         self.lock = asyncio.Lock()
+
+    @property
+    def active(self):
+        # A background form never pauses typing/streaming for the main chat.
+        return self.open.get(current(self.root)) if self.open else None
+
+    def status(self):
+        selected = current(self.root)
+        if not selected:
+            return 'Вопросы omp: наблюдение приостановлено.'
+        keys = supervised(self.root) | {selected}
+        pending = [q for k,q in self.open.items() if k in keys]
+        lines = [f'Вопросы omp: {len(pending)} · сессий: {len(keys)}']
+        for q in pending:
+            minutes = max(0,int(time.time())-q.opened)//60
+            state = 'нет подтверждения доставки' if not q.mid else f'ждёт {minutes} мин'
+            lines.append(f'    {q.label or q.key[-6:]} · {state}')
+        if self.unavailable & keys:
+            lines.append(f'Нет связи: {len(self.unavailable & keys)}. Проверьте /sessions.')
+        return '\n'.join(lines)
 
     async def edit(self, q):
         q.pending_edit = True
@@ -214,49 +244,122 @@ class Questions:
             if not exc.unchanged: raise
         q.pending_edit = False
 
-    async def close(self, status):
-        q,self.active = self.active,None
+    async def close(self, key, status):
+        q = self.open.pop(key,None)
         if q and q.mid:
             q.closed = status
             with suppress(ApiError): await self.edit(q)
 
     async def refresh(self):
         key = current(self.root)
-        item = None
-        if key:
-            try:
-                state = await asyncio.wait_for(relay(self.root,key,ask=True),2)
-                item = state.get('question')
-            except asyncio.TimeoutError:
-                return
-            except (OSError,ValueError):
-                pass
-        if self.active and (self.active.key!=key or not item or self.active.id!=item['id']):
-            await self.close('Вопрос закрыт в терминале или сессия отключена.')
-        if self.active and self.active.pending_edit:
-            await self.edit(self.active)
-        if item and not self.active and KEY.fullmatch(item['id']) and current(self.root)==key:
-            q = self.active = Question(key,item)
-            old = self.db.execute('SELECT mid FROM ask_messages WHERE ticket=?',(q.id,)).fetchone()
+        targets = supervised(self.root) | {key} if key else set()
+        self.unavailable.intersection_update(targets)
+        async with self.lock:
+            for old in self.open.keys()-targets:
+                await self.close(old,'Наблюдение за вопросом отключено.')
+        await asyncio.gather(*(self.check(k) for k in targets))
+
+    async def check(self,key):
+        previous = self.open.get(key)
+        try:
+            state = await asyncio.wait_for(relay(self.root,key,ask=True),2)
+        except (OSError,ValueError,asyncio.TimeoutError):
+            self.unavailable.add(key)
+            if not (self.root/(key+'.sock')).exists():
+                async with self.lock:
+                    await self.close(key,'Сессия отключена.')
+                (self.root/('watch-'+key)).unlink(missing_ok=True)
+            return
+        if not isinstance(state,dict) or not self.valid_state(state):
+            self.unavailable.add(key)
+            return
+        self.unavailable.discard(key)
+        try:
+            async with self.lock:
+                if not watching(self.root,key) or self.open.get(key) is not previous:
+                    return
+                await self.sync(key,state)
+        except ApiError as exc:
+            print('agent_ask_error',exc.code,flush=True)
+            q = self.open.get(key)
+            if exc.retry_after:
+                if q and not q.mid: self.open.pop(key,None)
+                await asyncio.sleep(exc.retry_after)
+            elif q and q.mid and not exc.temporary:
+                q.pending_edit = False
+
+    @staticmethod
+    def valid_state(state):
+        for name,identifier,body in (('question','id','html'),('final','ticket','answer')):
+            item=state.get(name)
+            if item is not None and not (isinstance(item,dict) and isinstance(item.get(identifier),str)
+                    and KEY.fullmatch(item[identifier]) and isinstance(item.get(body),str)):
+                return False
+        return all(isinstance(state.get(field,''),str) for field in ('project','session'))
+
+    async def sync(self,key,state):
+        item = state.get('question')
+        final = state.get('final')
+        background = current(self.root)!=key
+        project = ' '.join(state.get('project','').split())[:40]
+        label = project+' · '+state.get('session',key)[-6:] if project else key[-6:]
+        if not background and (final or (item and key not in self.open)):
+            # Only the selected terminal had unscoped tickets before supervision.
+            for ticket in (item and item['id'],final and final['ticket']):
+                if ticket and self.db.execute('SELECT 1 FROM ask_messages WHERE ticket=?',(ticket,)).fetchone():
+                    with self.db:
+                        self.db.execute('UPDATE ask_messages SET ticket=?,opened=? WHERE ticket=?',
+                                        (key+':'+ticket,int(time.time()),ticket))
+                        self.db.execute('UPDATE ask_finals SET ticket=? WHERE ticket=?',(key+':'+ticket,ticket))
+        if final:
+            ticket=final['ticket']
+            scoped=key+':'+ticket
+            # Reserve before sending: lost acknowledgements must not replay a final.
+            with self.db:
+                claimed=self.db.execute(
+                    'INSERT OR IGNORE INTO ask_finals SELECT ticket FROM ask_messages WHERE ticket=?',
+                    (scoped,)).rowcount
+            if claimed:
+                prefix = f'    {label}\n\n' if background else ''
+                try:
+                    await send(self.api,self.args.owner,prefix+final['answer'])
+                except ApiError as exc:
+                    print('agent_final_error',exc.code,flush=True)
+            with suppress(OSError,ValueError,asyncio.TimeoutError):
+                await asyncio.wait_for(relay(self.root,key,ask={'ack':ticket}),2)
+        q=self.open.get(key)
+        if q and (not item or q.id!=item['id']):
+            await self.close(key,'Вопрос закрыт в терминале.')
+            q=None
+        if not item or not watching(self.root,key):
+            return
+        if not q:
+            q=self.open[key]=Question(key,item)
+            q.label,q.background=label,background
+            scoped=key+':'+q.id
+            old=self.db.execute('SELECT mid,opened,reminded FROM ask_messages WHERE ticket=?',(scoped,)).fetchone()
             if old:
-                q.mid = old[0]
+                q.mid,q.opened,q.reminded=old
                 await self.edit(q)
-                return
-            result = await self.api.call('sendMessage',dict(chat_id=self.args.owner,protect_content=True,**q.render()))
-            q.mid = result['message_id']
-            with self.db:self.db.execute('INSERT INTO ask_messages VALUES(?,?)',(q.mid,q.id))
+            else:
+                result=await self.api.call('sendMessage',dict(chat_id=self.args.owner,protect_content=True,**q.render()))
+                q.mid=result['message_id']
+                with self.db:
+                    self.db.execute('INSERT INTO ask_messages(mid,ticket,opened) VALUES(?,?,?)',(q.mid,scoped,q.opened))
+        elif q.mid and (q.pending_edit or q.background!=background):
+            q.background=background
+            await self.edit(q)
+        if q.mid and not q.reminded and time.time()-q.opened>=300 and watching(self.root,key):
+            q.reminded=True
+            with self.db:
+                self.db.execute('UPDATE ask_messages SET reminded=1 WHERE mid=?',(q.mid,))
+            await self.api.call('sendMessage',dict(chat_id=self.args.owner,protect_content=True,
+                text=f'{label} · Вопрос ждёт ответа больше 5 минут. Откройте исходное сообщение.',
+                reply_parameters={'message_id':q.mid}))
 
     async def watch(self):
         while True:
-            try:
-                async with self.lock: await self.refresh()
-            except ApiError as exc:
-                print('agent_ask_error',exc.code,flush=True)
-                if exc.retry_after:
-                    if self.active and not self.active.mid: self.active = None
-                    await asyncio.sleep(exc.retry_after)
-                elif self.active and self.active.mid and not exc.temporary:
-                    self.active.pending_edit = False
+            await self.refresh()
             await asyncio.sleep(1)
 
     async def handle(self, update):
@@ -269,12 +372,20 @@ class Questions:
             if not (payer(query)==self.args.owner and chat.get('id')==self.args.owner and chat.get('type')=='private'
                     and (source.get('from') or {}).get('id')==self.args.bot_id and direct(source)):
                 return True
+        parent = (msg.get('reply_to_message') or {}).get('message_id')
+        selected=current(self.root)
+        if not query and not self.active and selected and not (msg.get('text') or '').startswith('/'):
+            if parent:
+                await self.refresh()
+            else:
+                await self.check(selected)
         async with self.lock:
-            q = self.active
+            mid = source.get('message_id') if query else parent
+            q = next((v for v in self.open.values() if v.mid==mid),None) if mid else self.active
             if query:
                 match = re.fullmatch(r'ask:([0-9a-f]{16}):([0-9a-f]{10}):(\d{1,3})',query['data'])
                 valid = (q and q.form and not q.pending_edit and q.mid and q.mid==source.get('message_id') and match and match[1]==q.id
-                         and match[2]==q.revision and current(self.root)==q.key and int(match[3])<len(q.actions))
+                         and match[2]==q.revision and watching(self.root,q.key) and int(match[3])<len(q.actions))
                 ack = dict(callback_query_id=query['id'])
                 if not valid: ack['text']='Этот вопрос уже закрыт.'
                 with suppress(ApiError): await self.api.call('answerCallbackQuery',ack,timeout=3)
@@ -292,19 +403,17 @@ class Questions:
                 try:
                     result = await asyncio.wait_for(relay(self.root,q.key,ask=payload),3)
                 except (OSError,ValueError,asyncio.TimeoutError):
-                    await self.close('Нет подтверждения от терминала. Проверьте сессию на Mac.')
+                    await self.close(q.key,'Нет подтверждения от терминала. Проверьте сессию на Mac.')
                     return True
                 status = 'Вопрос отменён.' if action=='cancel' else 'Ответ принят в omp.'
-                await self.close(status if result.get('accepted') else 'Вопрос уже закрыт.')
+                await self.close(q.key,status if result.get('accepted') else 'Вопрос уже закрыт.')
                 return True
-            if not q and current(self.root) and not (msg.get('text') or '').startswith('/'):
-                await self.refresh()
-                q = self.active
-            parent = (msg.get('reply_to_message') or {}).get('message_id')
             if parent and (not q or q.mid!=parent) and self.db.execute('SELECT 1 FROM ask_messages WHERE mid=?',(parent,)).fetchone():
                 return await self.notice('Этот вопрос уже закрыт.')
             if not q or (not parent and (msg.get('text') or '').startswith('/')): return False
-            if not q.mid or not q.form or current(self.root)!=q.key:
+            if not parent and len(self.open)>1:
+                return await self.notice('Открыто несколько вопросов. Ответьте на сообщение нужной сессии.')
+            if not q.mid or not q.form or not watching(self.root,q.key):
                 return await self.notice('Ответьте на открытый вопрос в терминале.')
             text = (msg.get('text') or '').strip()
             if not text or (parent and parent!=q.mid) or msg['message_id']<=q.mid:

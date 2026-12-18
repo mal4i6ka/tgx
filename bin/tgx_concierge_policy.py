@@ -1,6 +1,6 @@
 """Local job-inbox policy. Profiles are operator configuration, never Telegram metadata.
 
-No Telegram or tool access here. Only _classify uses I/O, and only to loopback.
+No Telegram access. Classifiers can only select a fixed intent, never generate replies.
 Set JOB_CONCIERGE_OLLAMA=0 to route unrecognized job questions to human review.
 """
 import http.client
@@ -145,7 +145,7 @@ def _question_parts(messages):
                         yield part, match[2] == '?'
 
 
-def decide(profile: dict, history: list[dict]) -> tuple[str, str]:
+def decide(profile: dict, history: list[dict], *, classify=None) -> tuple[str, str]:
     if not history or history[-1]['out'] or history[-1].get('seen'):
         return 'ignore', 'no pending inbound'
     if profile.get('kind') not in KINDS:
@@ -208,7 +208,7 @@ def decide(profile: dict, history: list[dict]) -> tuple[str, str]:
             if REMOTE_OK.search(s) or (_clear_job(s) and not re.search(r'\b(?:почему|зачем|ли\b|кто|умеете|гарантия)', s) and not question):
                 hits = ['materials']
             elif SUBJECT.search(s) and len(segments) == 1 and len(s) <= 1200:
-                category = _classify(s) if profile.get('model') is True else 'review'
+                category = (classify or _classify)(s) if profile.get('model') is True else 'review'
                 if category == 'review' or category not in MODEL_INTENTS:
                     return 'review', 'unrecognized job question'
                 hits = [category]

@@ -2,10 +2,14 @@
 from datetime import datetime, timezone
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
+import sqlite3
 
 from telethon import types
 
 import tgx_prospect_finder as finder
+from tgx_source_policy import profile_status
+from tgx_monitor import eligible_leads
 
 
 NOW = 2_000_000_000
@@ -104,6 +108,38 @@ class ParseTests(unittest.TestCase):
         self.assertNotEqual(first['brief_hash'], parse(BRIEF.replace('8', '7') + '\n' + CTA)['brief_hash'])
 
 
+class EligibilityTests(unittest.TestCase):
+    def test_profile_not_post(self):
+        src = SimpleNamespace(id=10, title='Студия')
+        full = SimpleNamespace(id=10, about='Новые брифы', participants_count=8000)
+        self.assertEqual(profile_status(src,full), 'eligible')
+        for text,expected in [('Канал A+', 'a_plus'), ('А\u200b＋', 'a_plus'),
+                              ('РКН: https://vk.cc/example', 'rkn'),
+                              ('https://www.gosuslugi.ru/snet/example', 'rkn')]:
+            full.about = text
+            with self.subTest(description=text):
+                self.assertEqual(profile_status(src,full), expected)
+        full.about = ''
+        src.bot_verification_icon = 5800899949440800754
+        self.assertEqual(profile_status(src,full), 'rkn')
+        src.bot_verification_icon = None
+        for count in (None, 10000, 12000):
+            full.participants_count = count
+            self.assertEqual(profile_status(src,full), 'unverified')
+
+    def test_alerts_require_recent_eligibility_for_the_same_channel(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.executescript('''CREATE TABLE leads(source,mid,category,digest,posted);
+            INSERT INTO leads VALUES('studio', 3, 'slides', 'first', 9900),
+                                    ('other', 7, 'email', 'second', 9901);''')
+        self.assertEqual(list(eligible_leads(db,0,10000)), [])
+        db.executescript('''CREATE TABLE source_status(source,status,checked);
+            INSERT INTO source_status VALUES('studio','eligible',9980),('other','rkn',9990);''')
+        self.assertEqual(list(eligible_leads(db,0,10000)), [('studio',3,'slides','first')])
+        self.assertEqual(list(eligible_leads(db,0,15000)), [])
+
+
 class ScanTests(unittest.IsolatedAsyncioTestCase):
     async def test_public_allowlist_actual_humans_and_recent_window(self):
         def channel(id, username, broadcast):
@@ -119,6 +155,8 @@ class ScanTests(unittest.IsolatedAsyncioTestCase):
                    post(BRIEF.replace('8', '4') + '\nПишите @fixture_alias', mid=15),
                    post(BRIEF + '\nПишите @fixture_unknown', mid=14, at=NOW - 10 * 86400)]
         class Reader:
+            async def __call__(self, req, *, flood_sleep_threshold):
+                return SimpleNamespace(full_chat=SimpleNamespace(id=100, about='', participants_count=950))
             async def get_entity(self, key):
                 return directory[key.removeprefix('@')]
 
@@ -129,6 +167,10 @@ class ScanTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(finder.time, 'time', return_value=NOW):
             leads = await finder.find(Reader(), ['@' + SOURCE.upper(), SOURCE, 'fixture_group'], limit=9)
         self.assertEqual([(lead['source_mid'], lead['peer_id'], lead['source_id']) for lead in leads], [(18, 1, 100)])
+        src.title='Fixture А+'
+        with patch.object(finder.time, 'time', return_value=NOW):
+            self.assertEqual(await finder.find(Reader(), [SOURCE], limit=9), [])
+        src.title='Fixture'
         # The same opening now points at a different contact. Do not choose either,
         # or resolve the otherwise unknown destination of the conflicting repost.
         history.insert(0, post(BRIEF + '\nПишите @fixture_conflict', mid=19))

@@ -144,6 +144,39 @@ async def command(args,data,make_client,entry):
         for key in ('interval','limit','peer_id'):
             n=getattr(args,key,None)
             if n is not None and (type(n) is not int or n<1):raise ValueError(f'{key}: нужно положительное целое число')
+        if (root/'mini.remote').exists():
+            # The local SQLite replica is not an authority for replies or money.
+            if op in ('status','log','review','creatives','stars-status','stars-events'):
+                from tgx_mini import on_request
+                warning=await on_request(data,ledger=True)
+                if warning:
+                    raise RuntimeError('Нет свежего отчёта: проверьте связь с Mac mini через Tailscale.')
+            if op=='status':
+                with closing(sqlite3.connect((data/'monitor'/'state.sqlite').as_uri()+'?mode=ro',uri=True)) as db:
+                    workers={k:{'at':at,'ok':bool(ok and fresh),'detail':detail} for k,at,ok,detail,fresh in db.execute(
+                        "SELECT name,at,ok,detail,at>unixepoch()-360 FROM mini_health WHERE name IN ('jobs','stars','orders_notify')")}
+                render.emit({'host':'Mac mini','replica':True,'service':workers,**audit(root,op)})
+                return
+            if op in ('creatives','stars-status','stars-events'):
+                cfg=settings(conf)
+                with closing(sqlite3.connect((root/'jobs.sqlite').as_uri()+'?mode=ro',uri=True)) as db:
+                    if op=='creatives':
+                        from tgx_prospect_report import report
+                        result=report(db,cfg['account'])
+                    elif op=='stars-status':
+                        from tgx_stars_ledger import get
+                        order=get(db,cfg['account'],args.bot_id,args.order_id)
+                        result={k:order[k] for k in ('order_id','bot_id','peer','stars','state','created_at','paid_at','refunded_at')}
+                    else:
+                        from tgx_stars_transport import credentials
+                        _,bot,_=credentials(args.bot)
+                        if not 1<=args.limit<=500:raise ValueError('--limit must be in 1..500')
+                        db.row_factory=sqlite3.Row
+                        result=[dict(row) for row in db.execute('SELECT update_id,kind,status,chat_id,message_id,at FROM stars_bot_events WHERE bot=? ORDER BY at DESC,update_id DESC LIMIT ?',(bot,args.limit))]
+                render.emit(result)
+                return
+            if op not in ('log','review','profiles','preview','prospects'):
+                raise ValueError('Рабочая база на Mac mini. Локальная копия только для чтения. Используйте администрирование на Mini.')
         if op=='stop':result=manage('stop',root,entry)
         elif op=='status':result={'configured':conf.is_file(),'profiles':len(read(peers)) if peers.exists() else 0,**audit(root,op),'service':manage('status',root,entry)}
         elif op in ('log','review'):result=audit(root,op,args.limit)

@@ -306,7 +306,9 @@ async def dispatch(db, client, peer, mid, answer, profile, allowed, *, manual, r
            declined=state == 'sent' and answer == policy.DECLINE)
 
 
-async def cycle(root, settings, make_client, db):
+async def cycle(root, settings, make_client, db, *, session=None, classify=None):
+    """A monitor may lend its verified session without opening a second connection."""
+    session = session or connection
     account = settings['account']
     def authorized(peer, mid, expected):
         if closed(db, peer):
@@ -314,7 +316,7 @@ async def cycle(root, settings, make_client, db):
         profile = profiles(db, settings, configured(root, settings)).get(peer)
         return profile == expected and profile is not None and mid > cursor(db, peer, profile)
 
-    async with connection(make_client, account) as client:
+    async with session(make_client, account) as client:
         check_owner(db, account, verified=True)
         manual = configured(root, settings)
         # An explicit enrollment must not turn back into implicit discovery when
@@ -344,7 +346,10 @@ async def cycle(root, settings, make_client, db):
     # Do not hold the shared tgx session lock while running local inference.
     for peer, mid, profile, history in items:
         try:
-            action, value = await asyncio.to_thread(policy.decide, profile, history)
+            if classify is None:
+                action, value = await asyncio.to_thread(policy.decide, profile, history)
+            else:
+                action, value = await asyncio.to_thread(policy.decide, profile, history, classify=classify)
         except (ValueError, OSError, RuntimeError, KeyError) as exc:
             event('policy_retry', peer=peer, mid=mid, error=type(exc).__name__)
             continue
@@ -354,7 +359,7 @@ async def cycle(root, settings, make_client, db):
             if capped(db, peer, int(time.time())):
                 finish(db, peer, mid, 'review', 'rate-cap')
                 continue
-            async with connection(make_client, account) as client:
+            async with session(make_client, account) as client:
                 await dispatch(db, client, peer, mid, value, profile, lambda: authorized(peer, mid, profile),
                                manual=peer in manual)
         elif action in ('ignore', 'review'):
@@ -363,7 +368,7 @@ async def cycle(root, settings, make_client, db):
             raise RuntimeError('invalid concierge policy action')
     from tgx_prospect import enabled, tick
     if enabled(root,account) or db.execute('SELECT 1 FROM pitches WHERE account=? LIMIT 1',(account,)).fetchone():
-        async with connection(make_client,account) as client:
+        async with session(make_client,account) as client:
             await tick(root,account,client,db,manual,event)
     with db:
         put_setting(db, 'last_ok', time.time())

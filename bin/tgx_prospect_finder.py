@@ -6,6 +6,7 @@ import unicodedata
 from urllib.parse import urlsplit
 
 from telethon import errors, types
+from tgx_source_policy import source_status
 
 
 # These limits bound both the history walk and the subsequent username resolutions.
@@ -218,7 +219,7 @@ async def find(client, sources: list[str], *, max_age_days: int = 7, limit: int 
     briefs, humans, found = {}, {}, []
     for name in names:
         channel = await _resolve(client, name)
-        if not public_broadcast(channel, name):
+        if not public_broadcast(channel, name) or await source_status(client, channel) != 'eligible':
             continue
         async for msg in client.iter_messages(channel, limit=limit):
             if msg.date and msg.date.timestamp() < now - max_age_days * 86400:

@@ -60,6 +60,12 @@ sys.exit({status})
         self.assertEqual(await self.run_events(events,progress=previews.append),'Report\n\nCorrection')
         self.assertEqual(previews,[phases])
 
+    async def test_repeated_advisor_final_does_not_duplicate_report(self):
+        report=dict(role='assistant',stopReason='stop',content=[dict(type='text',text='Answer received')])
+        events=[dict(type='agent_end',isTerminal=True,messages=[
+            dict(role='user'),report,dict(role='developer'),report])]
+        self.assertEqual(await self.run_events(events),'Answer received')
+
     async def test_only_completed_public_step_is_saved(self):
         step=dict(role='assistant',stopReason='toolUse',content=[
             dict(type='thinking',thinking='private'),

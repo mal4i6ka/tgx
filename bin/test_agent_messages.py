@@ -61,6 +61,18 @@ class Messages(unittest.IsolatedAsyncioTestCase):
         self.assertIn('✅ <s>A &lt; B &amp; C</s>',posts[1][1]['text'])
         self.assertEqual(posts[2][1]['rich_message']['markdown'],'Отчёт')
 
+    async def test_link_loss_is_not_a_completed_checklist(self):
+        api=AsyncMock()
+        api.call.return_value={'message_id':77}
+        draft=Draft(api,1,False)
+        async def generate():
+            draft.add([{'tasks':[{'content':'Review','status':'in_progress'}]}])
+            draft.add({'link':'interrupted'})
+        await draft.run(generate(),1)
+        text=[c.args[1]['text'] for c in api.call.call_args_list if c.args[0] in ('sendMessage','editMessageText')][-1]
+        self.assertIn('Связь прервана',text)
+        self.assertNotIn('Итог задач',text)
+
     async def test_native_plan_without_premium_falls_back_and_unpins(self):
         from tgx_agent_checklist import NativePlan
         api=AsyncMock()
@@ -111,6 +123,47 @@ class Messages(unittest.IsolatedAsyncioTestCase):
         api.call.side_effect=call
         answer,_=await draft.run(asyncio.sleep(4),42)
         self.assertIn('остановлен',answer)
+
+    async def test_rejected_rich_report_keeps_formatting_without_local_paths(self):
+        api=AsyncMock()
+        api.call.side_effect=[ApiError('sendRichMessage',400,refused=True),{'message_id':16}]
+        text=('## Release\n\n**Ready** [Site](https://example.org/)\n'
+              '<img src="/private/x.png" alt="Demo">\n|Check|Status|\n|---|---|\n|ZIP|OK|\n`<test>`')
+        await send(api,1,text)
+        first,second=api.call.await_args_list
+        self.assertNotIn('/private/',str(first.args[1]))
+        fields=second.args[1]
+        self.assertEqual(fields['parse_mode'],'HTML')
+        for part in ('<b>Release</b>','<b>Ready</b>','<a href="https://example.org/">Site</a>',
+                     'Demo','ZIP · OK','<code>&lt;test&gt;</code>'):
+            self.assertIn(part,fields['text'])
+        self.assertNotIn('/private/',fields['text'])
+        self.assertTrue(fields['protect_content'])
+        self.assertTrue(fields['reply_markup']['inline_keyboard'])
+
+    async def test_only_staged_images_reach_multipart(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from tgx_agent_output import RichFields,markdown
+        with TemporaryDirectory() as tmp, TemporaryDirectory() as other:
+            image=Path(tmp)/'demo.png'
+            image.write_bytes(b'\x89PNG\r\n\x1a\npixels')
+            link=Path(tmp)/'private.png'
+            link.symlink_to(image)
+            msg=f'<img src="{image}" alt="Demo">\n![link]({link})\n![remote](https://example.org/pic.png)'
+            api=AsyncMock()
+            api.exports=Path(tmp)
+            await send(api,1,msg)
+            fields=api.call.await_args.args[1]
+            self.assertFalse(RichFields(msg,{'chat_id':2},Path(other)).uploads)
+            wire,_=fields.multipart()
+            self.assertEqual(wire.count(b'pixels'),1)
+            self.assertIn(b'tg://photo?id=figure0',wire)
+            self.assertIn(b'attach://figure0',wire)
+            self.assertNotIn(tmp.encode(),wire)
+            self.assertNotIn(b'example.org',wire)
+            self.assertNotIn(tmp,markdown(msg))
+            self.assertNotIn(tmp,markdown(f'Introduction\n<img src="{image}'))
 
     async def test_fallback_only_on_definite_refusal(self):
         api=AsyncMock();api.call.side_effect=[ApiError('sendRichMessage',400,refused=True),True]

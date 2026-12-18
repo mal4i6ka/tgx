@@ -21,7 +21,13 @@ def _answer(event: dict) -> str:
     replies = [m for m in messages[start:] if m.get('role')=='assistant']
     if not replies or replies[-1].get('stopReason') != 'stop':
         return ''
-    return '\n\n'.join(filter(None, (_public_text(m,'final_answer') for m in replies if m.get('stopReason')=='stop')))
+    parts = []
+    for message in replies:
+        if message.get('stopReason')=='stop':
+            text = _public_text(message,'final_answer')
+            if text and (not parts or parts[-1]!=text):
+                parts.append(text)
+    return '\n\n'.join(parts)
 
 
 def _public_text(last, expected):

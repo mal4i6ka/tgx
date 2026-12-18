@@ -2,11 +2,11 @@
 import asyncio
 from contextlib import suppress
 from html import escape
-import re
 import secrets
 import time
 
 from tgx_agent_checklist import TRANSPORT_ERRORS
+from tgx_agent_output import RichFields, fallback_html, markdown
 from tgx_rich import RichError, rich_payload
 from tgx_stars_transport import ApiError
 
@@ -23,7 +23,7 @@ def button(label, action, style=None):
 def menu(shared):
     switch = button('🖥 Сессии', 'sessions')
     rows = [[button('📋 Задачи', 'tasks'), button('📊 Заказы', 'report')]]
-    rows.append([button('🔔 Мониторинг','monitor')])
+    rows.append([button('🔔 Мониторинг','monitor'),button('Вопросы','questions')])
     if shared:
         return rows + [[switch,button('💬 Отдельный чат','private')]]
     return [[button('🛠 Новая задача', 'compose', 'primary')], *rows, [switch, button('Новый диалог', 'reset')]]
@@ -88,11 +88,6 @@ def _reply_prompt(msg, text):
     return '\n'.join(parts)
 
 
-def markdown(text):
-    # Do not turn model-supplied image URLs into requests to third-party hosts.
-    return re.sub(r'!\[', '[', text)
-
-
 def pieces(text, limit):
     while len(text) > limit:
         at = text.rfind('\n', limit // 2, limit)
@@ -113,8 +108,8 @@ async def send(api, owner, text, keys=None):
     for index, part in enumerate(parts):
         markup = {'reply_markup': {'inline_keyboard': rows}} if rows and index == len(parts)-1 else {}
         try:
-            rich = rich_payload(markdown=markdown(part))
-            await api.call('sendRichMessage', {**base, **markup, 'rich_message': rich})
+            fields = RichFields(part, {**base, **markup}, getattr(api, 'exports', None))
+            await api.call('sendRichMessage', fields, timeout=35 if fields.uploads else 18)
             continue
         except RichError:
             pass
@@ -122,15 +117,17 @@ async def send(api, owner, text, keys=None):
             # Never resend on an ambiguous network failure.
             if not exc.refused or exc.temporary:
                 raise
-        chunks = list(pieces(part, 2000))
+        chunks = list(filter(None, (fallback_html(s) for s in pieces(markdown(part), 2000))))
         for i, chunk in enumerate(chunks):
             await api.call('sendMessage', {**base, **(markup if i == len(chunks)-1 else {}),
-                'text': chunk, 'link_preview_options': {'is_disabled': True}})
+                'text': chunk, 'parse_mode': 'HTML', 'link_preview_options': {'is_disabled': True}}, timeout=18)
 
 
-def _checklist(tasks, finished=False):
+def _checklist(tasks, finished=False, link='live'):
     done = sum(status == 'completed' for status, _ in tasks)
     heading = 'Итог задач' if finished and done != len(tasks) else 'Задачи'
+    if link=='interrupted': heading='Связь прервана · последний статус'
+    elif link=='waiting': heading='Жду OMP · последний статус'
     lines = [f'<b>{heading} · {done}/{len(tasks)}</b>']
     # Keep the active row visible even on very long plans, in UTF-16 limits.
     active = next((i for i,(s,_) in enumerate(tasks) if s=='in_progress'), done)
@@ -165,11 +162,16 @@ class Draft:
         self.done = asyncio.Event()
         self.writes = 0
         self.todos = None
+        self.link = 'live'
         self.list_changed = asyncio.Event()
         self.reports = asyncio.Queue()
 
     def add(self, delta):
         if isinstance(delta,dict):
+            if 'link' in delta:
+                self.link=delta['link']
+                if self.todos: self.list_changed.set()
+                return
             self.reports.put_nowait(delta['report'])
             self.text = ''
             return
@@ -226,7 +228,7 @@ class Draft:
                     if native.mid or not isinstance(exc,(PermissionError,ValueError,RuntimeError)):
                         return
                     native = None
-            text = None if native else _checklist(tasks, finished)
+            text = None if native else _checklist(tasks, finished, self.link)
             if text and text != previous:
                 fields = dict(chat_id=self.owner, text=text, parse_mode='HTML',
                               link_preview_options={'is_disabled':True})
@@ -330,6 +332,9 @@ class Draft:
                     with suppress(asyncio.CancelledError): await job
                     return '⏹ Ответ остановлен.', None
             return await job
+        except (asyncio.CancelledError, ConnectionError, asyncio.TimeoutError):
+            self.link='interrupted'
+            raise
         finally:
             self.done.set()
             self.changed.set()

@@ -2,6 +2,7 @@ import asyncio
 import json
 from pathlib import Path
 import sqlite3
+import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
@@ -28,9 +29,11 @@ class LiveQuestions(IsolatedAsyncioTestCase):
         self.args=SimpleNamespace(owner=7,bot_id=10,once=False,live=None)
         self.args.questions=Questions(self.db,self,self.args,self.root)
         self.question=None
+        self.final=None
         self.started=asyncio.Event()
         self.finish=asyncio.Event()
         self.posts=[]
+        self.next_mid=12
         self.answers=[]
         self.requests=[]
         self.updates=[]
@@ -44,7 +47,9 @@ class LiveQuestions(IsolatedAsyncioTestCase):
         try:
             request=json.loads(await reader.readline())
             if request.get('ask') is True:
-                result={'question':self.question}
+                result={'question':self.question,'final':self.final}
+            elif request.get('ask',{}).get('ack'):
+                result={'accepted':True}
             elif request.get('ask'):
                 result={'accepted':bool(self.question and self.question['id']==request['ask']['id'])}
                 if result['accepted']:
@@ -67,7 +72,10 @@ class LiveQuestions(IsolatedAsyncioTestCase):
             return result
         if method in ('sendMessage','editMessageText','sendRichMessage'):
             self.posts.append(fields)
-        return {'message_id':12}
+        if method=='sendMessage':
+            self.next_mid+=1
+            return {'message_id':self.next_mid-1}
+        return {'message_id':fields.get('message_id',12)}
 
     async def update(self, text=None, data=None, sender=7, mid=12, reply=None):
         self.seq+=1
@@ -103,6 +111,20 @@ class LiveQuestions(IsolatedAsyncioTestCase):
         self.assertEqual(self.requests,['настрой вход'])
         self.assertIn('Завершено',str(self.posts))
 
+    async def test_terminal_prompt_telegram_answer_gets_one_final_even_if_ack_lost(self):
+        self.question={'id':'d'*16,'html':HTML}
+        await self.args.questions.refresh()
+        await self.update(data=self.button('Автоматически'))
+        await self.update(data=self.button('Отправить'))
+        self.final={'ticket':self.answers[0]['id'],'answer':'Настройки применены'}
+        await self.args.questions.refresh()
+        await self.args.questions.refresh()
+        self.final={'ticket':'e'*16,'answer':'Чужой диалог'}
+        await self.args.questions.refresh()
+        self.assertEqual([p['rich_message']['markdown'] for p in self.posts if 'rich_message' in p],
+                         ['Настройки применены'])
+        self.assertFalse(self.requests)
+
     async def test_tui_wins_and_stale_text_is_not_a_new_prompt(self):
         self.question={'id':'a'*16,'html':HTML}
         await self.args.questions.refresh()
@@ -123,9 +145,8 @@ class LiveQuestions(IsolatedAsyncioTestCase):
         await self.update(data=self.button('Отправить'))
         self.assertEqual(self.answers[0]['data'],{'choice':'без доступа'})
         self.question={'id':'b'*16,'html':HTML}
-        self.db.execute('delete from ask_messages')
         await self.args.questions.refresh()
-        await self.update(data=self.button('Отменить'))
+        await self.update(data=self.button('Отменить'),mid=13)
         self.assertEqual(self.answers[-1],dict(cancel=True,id='b'*16))
 
     async def test_wrong_session_and_private_fields(self):
@@ -138,6 +159,92 @@ class LiveQuestions(IsolatedAsyncioTestCase):
         await self.args.questions.refresh()
         self.assertIsNone(self.args.questions.active)
         with self.assertRaises(ValueError):Form('<form><input name="token" type="password"></form>')
+
+    async def second(self):
+        key='b'*16
+        self.other={'id':'a'*16,'html':HTML}
+        self.other_answers=[]
+        self.other_final=None
+        async def handle(reader,writer):
+            try:
+                request=json.loads(await reader.readline())
+                ask=request.get('ask')
+                if ask is True:
+                    result=dict(session=key,project='Studio',question=self.other,final=self.other_final)
+                elif not ask:
+                    result=dict(session=key,project='Studio',busy=True,supervision=True)
+                elif ask.get('ack'):
+                    result=dict(accepted=True)
+                else:
+                    self.other_answers.append(ask)
+                    self.other=None
+                    result=dict(accepted=True)
+                writer.write(json.dumps(result).encode()+b'\n')
+            finally: writer.close()
+        server=await asyncio.start_unix_server(handle,self.root/(key+'.sock'))
+        self.addCleanup(server.close)
+        return key
+
+    async def test_two_same_tickets_reply_and_final_are_session_scoped(self):
+        key=await self.second()
+        self.question={'id':'a'*16,'html':HTML}
+        questions=self.args.questions
+        await questions.refresh()
+        self.assertEqual(len(self.posts),1)
+        await agent.supervise(self.root,key,True)
+        await questions.refresh()
+        self.assertIn('Studio',self.posts[-1]['text'])
+        self.assertIn('Вопросы omp: 2',questions.status())
+        self.assertEqual(agent.current(self.root),self.key)
+        await self.update('вариант для студии',reply=13)
+        submit=self.button('Отправить')
+        await self.update(data=submit,mid=12)
+        self.assertFalse(self.answers or self.other_answers)
+        await self.update(data=submit,mid=13)
+        self.assertEqual(self.other_answers,[{'id':'a'*16,'data':{'choice':'вариант для студии'}}])
+        self.assertFalse(self.answers)
+        self.assertEqual(questions.active.mid,12)
+        self.other_final={'ticket':'a'*16,'answer':'Студия готова'}
+        await questions.refresh()
+        await questions.refresh()
+        finals=[p['rich_message']['markdown'] for p in self.posts if 'rich_message' in p]
+        self.assertEqual(len(finals),1)
+        self.assertIn('Studio',finals[0])
+        self.assertIn('Студия готова',finals[0])
+        await self.update('другой ответ',reply=12)
+        await self.update(data=self.button('Отправить'))
+        self.assertEqual(self.answers[0]['data']['choice'],'другой ответ')
+
+    async def test_supervision_never_steals_chat_or_accepts_revoked_buttons(self):
+        key=await self.second()
+        await agent.supervise(self.root,key,True)
+        questions=self.args.questions
+        await questions.refresh()
+        submit=self.button('Отправить')
+        self.assertFalse(await questions.handle({'message':{'message_id':44,'text':'обычное сообщение'}}))
+        self.assertIsNone(questions.active)
+        await agent.supervise(self.root,key,False)
+        await self.update(data=submit)
+        await questions.refresh()
+        await self.update('ответ',reply=12)
+        self.assertFalse(self.other_answers or self.requests)
+        self.assertEqual(agent.current(self.root),self.key)
+
+    async def test_remind_once_across_restart_and_pause_private(self):
+        key=await self.second()
+        await agent.supervise(self.root,key,True)
+        await self.args.questions.refresh()
+        with self.db:
+            self.db.execute('UPDATE ask_messages SET opened=?',(int(time.time())-310,))
+        for _ in range(2):
+            self.args.questions=Questions(self.db,self,self.args,self.root)
+            await self.args.questions.refresh()
+        self.assertEqual([p['reply_parameters'] for p in self.posts if 'reply_parameters' in p],[{'message_id':12}])
+        self.assertIn('5 мин',self.args.questions.status())
+        (self.root/'shared.id').write_text('private')
+        await self.args.questions.refresh()
+        self.assertFalse(self.args.questions.open)
+        self.assertFalse(self.posts[-1]['reply_markup']['inline_keyboard'])
 
     def test_multiple_values(self):
         f=Form('<form><label><input type="checkbox" name="a" value="1" checked>A</label>'

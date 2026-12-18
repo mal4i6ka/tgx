@@ -14,6 +14,7 @@ from telethon import errors, functions, types
 
 from tgx_concierge_delivery import private_customer
 from tgx_prospect_finder import parse_post, public_broadcast
+from tgx_source_policy import source_status
 
 
 _KINDS = {'carousel', 'slides', 'email'}
@@ -149,6 +150,9 @@ async def apply(client, db, account, candidate, offer, *, daily_limit: int, min_
         channel = await client.get_entity('@' + candidate['source'])
         if not public_broadcast(channel, candidate['source']) or channel.id != candidate['source_id']:
             return _result('skipped', peer, reason='source_changed')
+        status = await source_status(client, channel)
+        if status != 'eligible':
+            return _result('skipped', peer, reason='source_' + status)
         user = await client.get_entity('@' + candidate['handle'])
         if not _active_user(user, candidate['handle'], peer):
             return _result('skipped', peer, reason='recipient_changed_or_ineligible')

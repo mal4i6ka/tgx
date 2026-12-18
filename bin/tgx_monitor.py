@@ -19,13 +19,19 @@ def status(data):
     path=data/'monitor'/'state.sqlite'
     if not path.exists():return 'Мониторинг не настроен.'
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
-        lines=['## 🔔 Мониторинг','Последняя проверка · время Mac']
-        for key,at,ok,detail in db.execute('SELECT name,at,ok,detail FROM health ORDER BY name'):
-            fresh=time.time()-at < (4200 if key=='leads' else 360)
+        mirror = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mini_snapshot'").fetchone()
+        snapshot = db.execute('SELECT at,review FROM mini_snapshot WHERE singleton=1').fetchone() if mirror else None
+        lines=['## 🔔 Мониторинг','Mac mini · Tailscale · время Mac' if snapshot else 'Последняя проверка · время Mac']
+        if snapshot and time.time()-snapshot[0]>180:
+            lines.append('Нет свежей связи с Mini. Ниже — последние известные данные.')
+        source='mini_health' if snapshot else 'health'
+        for key,at,ok,detail in db.execute(f'SELECT name,at,ok,detail FROM {source} ORDER BY name'):
+            fresh=time.time()-at < (4200 if key in ('leads','widgets') else 360)
             stamp=time.strftime('%H:%M:%S',time.localtime(at)) if at else '—'
-            lines.append(f"{'✅' if ok and fresh else '⚠️'} **{NAMES[key]}** · {stamp} {detail if fresh else 'нет свежей проверки'}")
-        failed=db.execute("SELECT count(*) FROM alerts WHERE state IN ('review','sending')").fetchone()[0]
-        if failed:lines.insert(1,f'⚠️ Без подтверждения доставки: {failed}')
+            title = {'widgets':'Виджеты','orders_notify':'Уведомления заказов'}.get(key, NAMES.get(key,key))
+            lines.append(f"{'✅' if ok and fresh else '⚠️'} **{title}** · {stamp} {detail}" + ('' if fresh else ' · нет свежей проверки'))
+        failed=snapshot[1] if snapshot else db.execute("SELECT count(*) FROM alerts WHERE state IN ('review','sending')").fetchone()[0]
+        if failed:lines.insert(1,f'Без подтверждения доставки: {failed} (за всё время)')
         return '\n\n'.join(lines)
 
 
@@ -76,7 +82,16 @@ def event(db,name,line,now):
         health(db,name,now,False,'Ошибка обхода')
 
 
+def eligible_leads(leads, since, now):
+    if not leads.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_status'").fetchone():
+        return
+    yield from leads.execute("""SELECT source,mid,category,digest FROM leads JOIN source_status USING(source)
+                               WHERE status='eligible' AND checked BETWEEN ? AND ? AND posted>=?""",
+                             (now-4200, now, max(since, now-14*86400)))
+
+
 def scan(root,db,cfg):
+    approved=set()
     now=int(time.time());jobs=root.parent/'job-concierge'
     for name,label in cfg['labels'].items():
         path={'jobs':jobs/'events.log','stars':jobs/cfg['stars']/'events.log'}.get(name,root/(name+'.log'))
@@ -100,14 +115,17 @@ def scan(root,db,cfg):
                     enqueue(db,'payment:'+str(i),('Оплачен' if outcome=='paid' else 'Возврат')+f' · {oid} · {n} ⭐')
         if name=='leads':
             with closing(sqlite3.connect((jobs/'design-leads.sqlite').as_uri()+'?mode=ro',uri=True)) as leads:
-                for source,mid,cat,digest in leads.execute('SELECT source,mid,category,digest FROM leads WHERE posted>=?',(cfg['since'],)):
-                    enqueue(db,'lead:'+digest,'На проверку · '+cat,f'https://t.me/{source}/{mid}')
+                for source,mid,cat,digest in eligible_leads(leads,cfg['since'],now):
+                    url=f'https://t.me/{source}/{mid}'
+                    approved.add(('lead:'+digest,url))
+                    enqueue(db,'lead:'+digest,'На проверку · '+cat,url)
         proc=subprocess.run(['launchctl','print',f'gui/{os.getuid()}/{label}'],capture_output=True,timeout=4)
         row=db.execute('SELECT at FROM health WHERE name=?',(name,)).fetchone()
         if b'state = running' not in proc.stdout:health(db,name,now,False,'Служба остановлена')
         elif name=='stars':health(db,name,now,True,'процесс запущен')
         elif now-(row[0] if row else cfg['since'])>(4200 if name=='leads' else 360):health(db,name,row[0] if row else 0,False,'Нет свежего обхода')
     health(db,'notify',now,True)
+    return approved
 
 
 async def deliver(api,owner,body,url):
@@ -131,8 +149,14 @@ async def main(root):
         CREATE TABLE IF NOT EXISTS offsets(name TEXT PRIMARY KEY,offset INTEGER);
         CREATE TABLE IF NOT EXISTS alerts(key TEXT PRIMARY KEY,body TEXT,url TEXT,state TEXT DEFAULT 'pending');''')
     while True:
-        with db:scan(root,db,cfg)
-        for key,body,url in db.execute("SELECT key,body,url FROM alerts WHERE state='pending' ORDER BY rowid LIMIT 6").fetchall():
+        with db:approved=scan(root,db,cfg)
+        batch=[]
+        for key,body,url in db.execute("SELECT key,body,url FROM alerts WHERE state='pending' ORDER BY rowid"):
+            if key.startswith('lead:') and (key,url) not in approved:
+                continue
+            batch.append((key,body,url))
+            if len(batch)==6:break
+        for key,body,url in batch:
             with db:db.execute("UPDATE alerts SET state='sending' WHERE key=?",(key,))
             try:
                 msg=await deliver(api,cfg['owner'],body,url)
