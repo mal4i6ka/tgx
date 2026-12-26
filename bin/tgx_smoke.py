@@ -4879,6 +4879,157 @@ async def tl_compat_regression() -> None:
           and out["чат"] == "отмечен как не спам")
 
 
+async def feed_regression() -> None:
+    """Лента каналов: классы из схемы, склейка альбомов, страницы и отметки."""
+    from datetime import datetime, timezone
+
+    from telethon.extensions import BinaryReader
+    from telethon.tl import types
+    from telethon.tl.alltlobjects import LAYER
+
+    import tgx_feed
+    import tgx_mcp
+    import tgx_tl_compat as C
+
+    F = C.feed
+    H = C.FEED_CLASSES
+    check("лента руками — только пока Telethon ниже 237", C.HANDWRITTEN_FEED == (LAYER < 237))
+
+    def stamp(n):
+        return datetime.fromtimestamp(1_800_000_000 + n, timezone.utc)
+
+    def pos(cls, n, channel=5):
+        return cls(date=stamp(n), peer=types.PeerChannel(channel), id=n)
+
+    channel = types.InputPeerChannel(channel_id=5, access_hash=7)
+    settings = H["FeedSettings"](exclude_archive=True, filter_ids=[3, 4],
+                                 for_you_translate_to_lang="ru",
+                                 for_you_do_not_translate_langs=["en", "de"])
+    samples = [
+        settings, H["GetSettingsRequest"](),
+        H["FeedSourcesSettings"](filter_ids=[]), H["FeedSourcesSettings"](exclude_archive=True),
+        H["GetFeedRequest"](filter_id=0, offset_position=pos(H["FeedPosition"], 9), add_offset=-1,
+                            limit=5, hash=1 << 40),
+        H["GetForYouRequest"](limit=5, query="космос", refresh=True),
+        H["SetInterestCategoriesRequest"](category_ids=[1, 2]),
+        H["FeedMessages"](settings=settings, max_position=pos(H["FeedPosition"], 2),
+                          messages=[], chats=[], users=[]),
+        H["ReadFeedRequest"](filter_id=0, max_position=pos(H["FeedPosition"], 3)),
+    ]
+    for obj in samples:
+        raw = bytes(obj)
+        reader = BinaryReader(raw)
+        reader.read_int()
+        back = type(obj).from_reader(reader)
+        check(f"{type(obj).__name__[1:]} читается обратно тем же",
+              bytes(back) == raw and not reader.read()
+              and all(bool(v) == bool(obj.to_dict()[k]) for k, v in back.to_dict().items()))
+    refused = False
+    try:
+        H["GetFeedRequest"](limit=1)
+    except TypeError:
+        refused = True
+    check("вызов без обязательного поля отвергается сразу", refused)
+
+    def post(n, text="", album=None, channel_id=5):
+        return types.Message(id=n, peer_id=types.PeerChannel(channel_id), date=stamp(n),
+                             message=text, grouped_id=album)
+
+    chat = types.Channel(id=5, title="Канал", photo=types.ChatPhotoEmpty(), date=stamp(0),
+                         username="kanal", access_hash=7)
+    # Альбом 77 разорван границей страницы.
+    pages = [[post(9, "девять"), post(8, album=77)], [post(7, "подпись", album=77), post(6, "шесть")]]
+    sent = []
+    answers = {}
+
+    class Server:
+        async def get_input_entity(self, peer):
+            return peer
+
+        async def get_messages(self, _peer, ids):
+            return post(ids) if ids != 404 else None
+
+        async def __call__(self, request):
+            sent.append(request)
+            name = type(request).__name__.lstrip("_")
+            if name in answers:
+                if isinstance(answers[name], Exception):
+                    raise answers[name]
+                return answers[name]
+            if name == "GetFeedRequest":
+                number = 0 if request.offset_position is None else {8: 1}.get(
+                    request.offset_position.id, 2)
+                messages = pages[number] if number < 2 else []
+                return F.FeedMessages(
+                    settings=settings, messages=messages, chats=[chat], users=[],
+                    min_position=pos(F.FeedPosition, messages[-1].id) if messages else None,
+                    read_max_position=pos(F.FeedPosition, 7))
+            return True
+
+    feed = tgx_feed.Feed(Server())
+    rows = await feed.added(limit=10)
+    check("альбом через границу страниц — один пост с подписью",
+          [r["id"] for r in rows] == [9, 7, 6] and rows[1]["text"] == "[альбом: 2] подпись")
+    check("новое — то, что выше отметки прочтения", [r["новое"] for r in rows] == [True, True, False])
+    check("у поста есть канал и адрес", rows[0]["канал"] == "Канал" and rows[0]["адрес"] == "@kanal")
+    check("--limit считает посты, а не сообщения", len(await feed.added(limit=2)) == 2)
+
+    answers["GetForYouRequest"] = F.ForYouFeed(
+        items=[F.FeedItemMessage(message=post(3, "три")), F.FeedItemInterestCategories(),
+               F.FeedItemMessageGroup(messages=[post(1), post(2, "два")])], chats=[chat], users=[])
+    found = await feed.for_you()
+    check("«Для вас» разбирает посты, альбомы и вопрос об интересах",
+          [r["id"] for r in found["посты"]] == [3, 2] and found["спрашивает интересы"])
+
+    entity = types.PeerChannel(5)
+    await feed.mark_read(entity, 9)
+    check("прочтение уходит с датой самого поста",
+          sent[-1].max_position.id == 9 and sent[-1].max_position.date == stamp(9))
+    refused = False
+    try:
+        await feed.mark_read(entity, 404)
+    except tgx_feed.FeedError:
+        refused = True
+    check("прочесть до несуществующего поста нельзя", refused)
+
+    answers["GetInterestCategoriesRequest"] = F.InterestCategories(
+        categories=[F.InterestCategory(id=1, title="Наука", emoji="🔬")], selected=[1])
+    before, refused = len(sent), False
+    try:
+        await feed.set_interests([1, 99])
+    except tgx_feed.FeedError:
+        refused = not any("SetInterest" in type(r).__name__ for r in sent[before:])
+    check("неизвестный интерес не уходит на сервер", refused)
+
+    answers["GetSettingsRequest"] = settings
+    before = len(sent)
+    await feed.configure(folders=[])
+    source = next(r for r in sent[before:] if "GetFeed" in type(r).__name__).settings
+    check("--all-channels не трогает настройку архива",
+          source.exclude_archive is True and source.filter_ids == [])
+    await feed.hide(channel, hidden=False)
+    check("вернуть канал — тот же вызов с hidden=False", sent[-1].hidden is False)
+
+    answers["GetSettingsRequest"] = RuntimeError("ACCESS_DENIED")
+    said = ""
+    try:
+        await feed.settings()
+    except tgx_feed.FeedError as exc:
+        said = str(exc)
+    check("закрытая лента объясняется словами", "недоступна" in said)
+
+    saved = set(tgx_mcp.ALLOWED_PEERS)
+    refused = False
+    try:
+        tgx_mcp.ALLOWED_PEERS = {"allowed"}
+        await tgx_mcp._run_cli(("feed", "added"), {}, {})
+    except tgx_mcp.TgxError as exc:
+        refused = "TGX_MCP_PEERS" in str(exc)
+    finally:
+        tgx_mcp.ALLOWED_PEERS = saved
+    check("при списке разрешённых чатов лента агенту закрыта", refused)
+
+
 async def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     scratch_regression()
@@ -4891,6 +5042,7 @@ async def main() -> int:
     appearance_regression()
     await forum_regression()
     await tl_compat_regression()
+    await feed_regression()
     await transcribe_regression()
     await guard_regression()
     await contacts_regression()
