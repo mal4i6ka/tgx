@@ -54,7 +54,7 @@ class ApiError(RuntimeError):
 def _media_form(fields, media):
     boundary = secrets.token_hex(24)
     chunks = []
-    for name in ('chat_id','parse_mode','caption','reply_markup',media):
+    for name in ('chat_id','parse_mode','caption','reply_markup','protect_content',media):
         if name not in fields:
             continue
         value = fields[name]
@@ -64,7 +64,7 @@ def _media_form(fields, media):
                     else b'; filename="Studio.zip"\r\nContent-Type: application/zip\r\n\r\n')
             chunks.extend([info,value])
         else:
-            text = json.dumps(value, ensure_ascii=False) if name == 'reply_markup' else str(value)
+            text = json.dumps(value, ensure_ascii=False) if name in ('reply_markup','protect_content') else str(value)
             chunks.extend([b'\r\n\r\n',text.encode()])
         chunks.append(b'\r\n')
     chunks.append(f'--{boundary}--\r\n'.encode())

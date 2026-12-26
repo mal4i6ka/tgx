@@ -150,7 +150,11 @@ def configured(root, settings):
 
 def profiles(db, settings, known):
     for peer,mid,kind,url,price in db.execute("SELECT peer,sent_mid,kind,case_url,price FROM pitches WHERE account=? AND state='sent' AND sent_mid>0",(settings.get('account'),)):
-        known.setdefault(peer,{**settings['defaults'],'kind':kind,'case':url,'price':price,'floor':mid,'model':settings['model']})
+        if kind == 'reviewed':
+            # Bespoke applications have no pre-approved rate or canned replies.
+            known[peer] = {'kind':kind,'floor':mid,'model':False}
+        else:
+            known.setdefault(peer,{**settings['defaults'],'kind':kind,'case':url,'price':price,'floor':mid,'model':settings['model']})
     if settings['discover'] is True:
         campaigns = {c['name']: c for c in settings['campaigns']}
         for peer, kind in db.execute('SELECT peer,kind FROM enrolled'):
@@ -190,6 +194,8 @@ async def discover(db, client, known, campaigns):
                     continue
                 if peer in known or db.execute('SELECT 1 FROM baseline WHERE peer=?', (peer,)).fetchone():
                     continue
+                if db.execute("SELECT 1 FROM pitches WHERE peer=? AND kind='reviewed'",(peer,)).fetchone():
+                    continue  # Do not auto-enroll before the custom pitch receipt is reconciled.
                 msg = dialog.message
                 if not direct(msg) or msg.out:
                     continue

@@ -15,6 +15,10 @@ from tgx_stars_transport import ApiError, credentials, direct, identify, listene
 from tgx_agent_messages import Draft, UPDATES, _reply_prompt, button, menu, send
 from tgx_agent_sessions import EXTENSION, atomic, current, describe, install, relay, sessions, supervise
 from tgx_agent_ask import Questions
+import tgx_agent_albums as albums
+
+
+ALBUM_SETTLE = 2
 
 
 def register(sub, data):
@@ -71,6 +75,7 @@ def setup(db,owner):
             opened INTEGER NOT NULL DEFAULT 0, reminded INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS ask_finals(ticket TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS task_input(mid INTEGER PRIMARY KEY, expires INTEGER);''')
+    albums.ensure(db)
     # Keep the original message IDs so old replies remain recognisable.
     columns={r[1] for r in db.execute('PRAGMA table_info(ask_messages)')}
     for name in ('opened','reminded'):
@@ -82,12 +87,35 @@ def setup(db,owner):
         db.execute("UPDATE tasks SET status='interrupted' WHERE status='running'")
 
 
+async def album_turn(db, api, args, msg, root, sid, progress):
+    """One turn for a whole owner album; attachments are data, caption is never a command."""
+    from tgx_agent_turn import turn
+    from tgx_agent_media import MediaError, receive_album
+    with tempfile.TemporaryDirectory(dir=root) as folder:
+        try:
+            caption,files=await receive_album(api,api._token,msg['album'],Path(folder))
+        except MediaError as exc:
+            return str(exc),None
+        prompt=albums.prompt(caption,files,forwarded=msg.get('forwarded',False))
+        if sid:
+            try:
+                return await relay(root,sid,prompt,progress),None
+            except (OSError,ValueError,asyncio.TimeoutError):
+                if progress: progress({'link':'interrupted'})
+                return 'Связь с терминалом потеряна. Проверьте результат до повтора.',[[button('Сессии','sessions')]]
+        session=db.execute('SELECT session FROM bridge').fetchone()[0]
+        result=await turn(args.omp,args.cwd,root/'sessions',session,prompt,files,work=False,progress=progress)
+        return result,None
+
+
 async def route(db, api, args, msg, root, progress=None):
     from tgx_agent_turn import turn
     from tgx_agent_media import MediaError, receive
     mid = msg['message_id']; text = (msg.get('text') or '').strip()
     mode=root/'shared.id'
     sid=current(root)
+    if msg.get('album') is not None:
+        return await album_turn(db,api,args,msg,root,sid,progress)
     if text=='/questions':
         return args.questions.status(),[[button('Обновить','questions'),button('Сессии','sessions')]]
     if text in ('/monitor','/report'):
@@ -333,23 +361,51 @@ async def deliver(db,api,args,msg,root,cursor):
         await send(api,args.owner,'Не удалось обработать запрос. Проверьте состояние агента на Mac. Задачу автоматически не повторяю.')
 
 
+async def flush_albums(db,api,args,root,added):
+    # Run at most one album turn per poll; the rest settle on the next cycle. While
+    # a turn is in flight the items stay buffered, so a busy agent never drops them.
+    if args.live and args.live.done():
+        await args.live
+        args.live=None
+    if args.live:
+        return
+    for key in albums.due(db,added=added,once=args.once):
+        items=albums.pop(db,key)
+        if not items:continue
+        amsg=albums.assemble(key,items)
+        cursor=db.execute('SELECT cursor FROM bridge').fetchone()[0]
+        if not args.once and current(root):
+            args.live=asyncio.create_task(deliver(db,api,args,amsg,root,cursor))
+            await asyncio.sleep(0)
+            return
+        await deliver(db,api,args,amsg,root,cursor)
+
+
 async def poll(db,api,args,root):
     cursor=db.execute('SELECT cursor FROM bridge').fetchone()[0]
-    updates=await api.call('getUpdates',{'offset':cursor,'timeout':0 if args.once else 20,'allowed_updates':UPDATES},timeout=28)
+    waiting=albums.pending(db)
+    timeout=0 if args.once else (ALBUM_SETTLE if waiting else 20)
+    updates=await api.call('getUpdates',{'offset':cursor,'timeout':timeout,'allowed_updates':UPDATES},timeout=28)
+    added=set()
     for update in updates:
         uid=update['update_id']
+        if uid<cursor:continue
+        cursor=uid+1
+        msg=update.get('message') or {}
+        if albums.candidate(msg,args.owner):
+            added.add(albums.admit(db,msg,cursor))
+            continue
         # Commit consumption first: never execute the same task again after a crash.
-        with db:db.execute('UPDATE bridge SET cursor=?',(uid+1,))
+        with db:db.execute('UPDATE bridge SET cursor=?',(cursor,))
         if 'callback_query' in update:
             if await args.questions.handle(update):continue
             msg=await callback(api,update['callback_query'],args.owner,args.bot_id,db)
             if not msg:continue
         else:
-            msg=update.get('message') or {}
-            if not authorized(msg,args.owner):continue
+            if 'album' in msg or 'media_group_id' in msg or not authorized(msg,args.owner):continue
             # Native plans and their service updates originate from the owner,
             # but neither is a new prompt for the agent.
-            if not any(msg.get(k) for k in ('text','caption','photo','voice','document')):continue
+            if not any(msg.get(k) for k in ('text','caption','photo','voice','document','video','audio')):continue
             if await args.questions.handle(update):continue
         # Keep exactly one getUpdates consumer while a live terminal is waiting for input.
         if args.live and args.live.done():
@@ -364,6 +420,7 @@ async def poll(db,api,args,root):
             await asyncio.sleep(0)
         else:
             await deliver(db,api,args,msg,root,uid+1)
+    await flush_albums(db,api,args,root,added)
 
 
 async def run(args):

@@ -94,7 +94,7 @@ def _ack_id(response, rid):
     return None
 
 
-async def _verify(client, db, account, target, body, created, mid=None):
+async def _verify(client, db, account, target, body, created, mid=None, *, album=False):
     peer = target.user_id
     if mid is None:
         messages = await client.get_messages(target, limit=40)
@@ -104,7 +104,8 @@ async def _verify(client, db, account, target, body, created, mid=None):
     for m in messages:
         if (not isinstance(m, types.Message) or not (m.id > 0 and m.out and m.date)
                 or (mid is not None and m.id != mid) or not isinstance(m.peer_id, types.PeerUser)
-                or m.peer_id.user_id != peer or m.message != body or m.media or m.reply_to
+                or m.peer_id.user_id != peer or m.message != body or m.reply_to
+                or (not (m.grouped_id and m.photo) if album else bool(m.media))
                 or m.fwd_from or m.via_bot_id or m.edit_date or m.from_scheduled or m.post
                 or (m.from_id is not None and not (isinstance(m.from_id, types.PeerUser)
                                                    and m.from_id.user_id == account))):
@@ -208,11 +209,11 @@ async def reconcile(client, db, account, peer) -> dict:
     """Read Telegram history by pinned peer ID. Only a verified receipt changes local state."""
     if db.in_transaction:
         raise ValueError('reconciliation requires an independent transaction')
-    row = db.execute('SELECT state,body,created,sent_mid FROM pitches WHERE account=? AND peer=?',
+    row = db.execute('SELECT state,body,created,sent_mid,kind,creative FROM pitches WHERE account=? AND peer=?',
                      (account, peer)).fetchone()
     if row is None:
         return _result('skipped', peer, reason='no_reservation')
-    state, body, created, mid = row
+    state, body, created, mid, kind, creative = row
     if state not in ('reserved', 'review'):
         return _result(state, peer, mid=mid)
     if not await _same_account(client, account):
@@ -220,7 +221,8 @@ async def reconcile(client, db, account, peer) -> dict:
     try:
         target = await client.get_input_entity(types.PeerUser(peer))
         if isinstance(target, types.InputPeerUser) and target.user_id == peer:
-            return await _verify(client, db, account, target, body, created)
+            return await _verify(client, db, account, target, body, created,
+                                 album=kind=='reviewed' and creative=='operator-album')
     except errors.FloodError:
         raise
     except (ValueError, errors.RPCError, OSError, EOFError):
