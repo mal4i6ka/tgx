@@ -13,6 +13,9 @@ import tgx_net
 
 
 MAX_BYTES = 12 * 1024 * 1024
+ALBUM_MAX_ITEMS = 10
+ALBUM_MAX_TOTAL = 60 * 1024 * 1024
+_PATH = r'(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*'
 
 
 class MediaError(RuntimeError):
@@ -22,6 +25,43 @@ class MediaError(RuntimeError):
 def _check_size(size):
     if size is not None and size > MAX_BYTES:
         raise MediaError('Вложение больше 12 МБ. Пришлите файл поменьше.')
+
+
+def _ext(name, default):
+    ext = Path(name or '').suffix
+    return ext.lower() if re.fullmatch(r'\.[a-zA-Z0-9]{1,12}', ext) else default
+
+
+def _select(msg):
+    """Return (kind, item, suffix) for the first attachment, or None for text only.
+
+    Sender-provided names are never used for paths, only to pick a safe suffix.
+    """
+    if msg.get('voice'):
+        return 'voice', msg['voice'], '.ogg'
+    if msg.get('document'):
+        item = msg['document']
+        return 'document', item, _ext(item.get('file_name'), '.bin')
+    if msg.get('video'):
+        item = msg['video']
+        return 'video', item, _ext(item.get('file_name'), '.mp4')
+    if msg.get('audio'):
+        item = msg['audio']
+        return 'audio', item, _ext(item.get('file_name'), '.m4a')
+    if msg.get('photo'):
+        item = max(msg['photo'], key=lambda p: p['width'] * p['height'])
+        return 'photo', item, '.jpg'
+    return None
+
+
+async def _getfile(api, file_id):
+    try:
+        info = await api.call('getFile', {'file_id': file_id})
+    except (RuntimeError, OSError, HTTPException, ValueError):
+        raise MediaError('Не удалось получить файл из Telegram. Пришлите вложение ещё раз.') from None
+    if not re.fullmatch(_PATH, info.get('file_path') or ''):
+        raise MediaError('Telegram не вернул допустимый путь к файлу. Пришлите вложение ещё раз.')
+    return info
 
 
 def _download(token, remote, target, expected):
@@ -84,29 +124,16 @@ async def _transcribe(audio, folder):
 async def receive(api, token: str, msg: dict, folder: Path) -> tuple[str, list[Path]]:
     """Return prompt and private attachments; caller owns folder until the turn ends."""
     text = (msg.get('text') or msg.get('caption') or '').strip()
-    if msg.get('voice'):
-        kind, item, suffix = 'voice', msg['voice'], '.ogg'
-    elif msg.get('document'):
-        kind, item = 'document', msg['document']
-        # Never use sender-provided names, even for temporary files.
-        ext = Path(item.get('file_name') or '').suffix
-        suffix = ext.lower() if re.fullmatch(r'\.[a-zA-Z0-9]{1,12}', ext) else '.bin'
-    elif msg.get('photo'):
-        item = max(msg['photo'], key=lambda p: p['width'] * p['height'])
-        kind, suffix = 'photo', '.jpg'
-    else:
+    selected = _select(msg)
+    if selected is None:
         return text, []
+    kind, item, suffix = selected
 
     _check_size(item.get('file_size'))
-    try:
-        info = await api.call('getFile', {'file_id': item['file_id']})
-    except (RuntimeError, OSError, HTTPException, ValueError):
-        raise MediaError('Не удалось получить файл из Telegram. Пришлите вложение ещё раз.') from None
+    info = await _getfile(api, item['file_id'])
     expected = info.get('file_size', item.get('file_size'))
     _check_size(expected)
-    remote = info.get('file_path') or ''
-    if not re.fullmatch(r'(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*', remote):
-        raise MediaError('Telegram не вернул допустимый путь к файлу. Пришлите вложение ещё раз.')
+    remote = info['file_path']
 
     try:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -128,3 +155,54 @@ async def receive(api, token: str, msg: dict, folder: Path) -> tuple[str, list[P
                     path.unlink(missing_ok=True)
     except (OSError, HTTPException, ValueError, asyncio.TimeoutError):
         raise MediaError('Не удалось сохранить вложение. Проверьте сеть и свободное место на Mac.') from None
+
+async def receive_album(api, token: str, items: list[dict], folder: Path) -> tuple[str, list[Path]]:
+    """Download every attachment of one album. All-or-clear: any failure removes
+    all files already written and raises. The caption is returned as data only.
+    """
+    caption = ''
+    selected = []
+    for item in items:
+        text = (item.get('caption') or item.get('text') or '').strip()
+        if text and not caption:
+            caption = text
+        found = _select(item)
+        # Voice is never part of a Telegram album; ignore anything non-media.
+        if found and found[0] != 'voice':
+            selected.append(found)
+    if not selected:
+        raise MediaError('В альбоме не оказалось вложений для чтения. Пришлите фото или файлы ещё раз.')
+    if len(selected) > ALBUM_MAX_ITEMS:
+        raise MediaError(f'В альбоме больше {ALBUM_MAX_ITEMS} вложений. Пришлите меньше за раз.')
+    declared = sum(part[1].get('file_size') or 0 for part in selected)
+    if declared > ALBUM_MAX_TOTAL:
+        raise MediaError('Альбом больше 60 МБ суммарно. Пришлите его частями.')
+
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if folder.is_symlink():
+        raise MediaError('Укажите для вложений отдельную папку, а не ссылку.')
+    paths: list[Path] = []
+    total = 0
+    try:
+        for kind, item, suffix in selected:
+            _check_size(item.get('file_size'))
+            info = await _getfile(api, item['file_id'])
+            expected = info.get('file_size', item.get('file_size'))
+            _check_size(expected)
+            with tempfile.NamedTemporaryFile(dir=folder, prefix=kind + '-', suffix=suffix, delete=False) as target:
+                path = Path(target.name)
+                paths.append(path)
+                await asyncio.wait_for(asyncio.to_thread(_download, token, info['file_path'], target, expected), 45)
+                target.flush()
+            total += path.stat().st_size
+            if total > ALBUM_MAX_TOTAL:
+                raise MediaError('Альбом больше 60 МБ суммарно. Пришлите его частями.')
+        return caption, paths
+    except MediaError:
+        for path in paths:
+            path.unlink(missing_ok=True)
+        raise
+    except (OSError, HTTPException, ValueError, asyncio.TimeoutError):
+        for path in paths:
+            path.unlink(missing_ok=True)
+        raise MediaError('Не удалось сохранить альбом. Проверьте сеть и свободное место на Mac.') from None

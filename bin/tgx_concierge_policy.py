@@ -148,6 +148,8 @@ def _question_parts(messages):
 def decide(profile: dict, history: list[dict], *, classify=None) -> tuple[str, str]:
     if not history or history[-1]['out'] or history[-1].get('seen'):
         return 'ignore', 'no pending inbound'
+    if profile.get('kind') == 'reviewed':
+        return 'review', 'personal application follow-up'
     if profile.get('kind') not in KINDS:
         return 'review', 'unknown profile'
     boundary = next((i + 1 for i in range(len(history) - 1, -1, -1)

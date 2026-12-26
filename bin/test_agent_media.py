@@ -115,3 +115,73 @@ class AgentMedia(unittest.IsolatedAsyncioTestCase):
         with patch.object(media.shutil, 'which', return_value=None), self.assertRaisesRegex(media.MediaError, 'ffmpeg'):
             await self.receive(msg)
         self.assertFalse(list(self.folder.iterdir()))
+
+
+class AlbumMedia(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name) / 'attachments'
+        self.api = AsyncMock()
+        self.token = 'album-token-never-disclose'
+        connection = patch.object(media, 'HTTPSConnection')
+        self.http = connection.start()
+        self.addCleanup(connection.stop)
+
+    def bytes_per_item(self, *blobs):
+        self.http.return_value.getresponse.side_effect = [Response(b) for b in blobs]
+
+    async def album(self, items):
+        return await media.receive_album(self.api, self.token, items, self.folder)
+
+    async def test_mixed_types_sorted_with_caption_from_any_item(self):
+        items = [
+            {'message_id': 5, 'photo': [{'file_id': 'ph', 'width': 4, 'height': 6}]},
+            {'message_id': 6, 'caption': 'смотри', 'video': {'file_id': 'vd'}},
+            {'message_id': 7, 'document': {'file_id': 'dc', 'file_name': 'spec.PDF'}},
+        ]
+        self.api.call.side_effect = [
+            {'file_path': 'photos/a.jpg'}, {'file_path': 'videos/b.mp4'}, {'file_path': 'docs/c.pdf'}]
+        self.bytes_per_item(b'one', b'two', b'three')
+        caption, files = await self.album(items)
+        self.assertEqual(caption, 'смотри')
+        self.assertEqual([f.suffix for f in files], ['.jpg', '.mp4', '.pdf'])
+        self.assertEqual([f.read_bytes() for f in files], [b'one', b'two', b'three'])
+        self.assertTrue(all(f.stat().st_mode & 0o077 == 0 for f in files))
+
+    async def test_any_item_failure_removes_all_downloaded_files(self):
+        items = [{'message_id': 1, 'photo': [{'file_id': 'a', 'width': 1, 'height': 1}]},
+                 {'message_id': 2, 'photo': [{'file_id': 'b', 'width': 1, 'height': 1}]}]
+        self.api.call.side_effect = [{'file_path': 'photos/a.jpg'}, OSError('boom')]
+        self.bytes_per_item(b'first', b'second')
+        with self.assertRaises(media.MediaError):
+            await self.album(items)
+        self.assertFalse(list(self.folder.iterdir()))
+
+    async def test_aggregate_limit_rejected_before_network(self):
+        with patch.object(media, 'ALBUM_MAX_TOTAL', 10):
+            items = [{'message_id': 1, 'photo': [{'file_id': 'a', 'width': 1, 'height': 1, 'file_size': 6}]},
+                     {'message_id': 2, 'photo': [{'file_id': 'b', 'width': 1, 'height': 1, 'file_size': 6}]}]
+            with self.assertRaisesRegex(media.MediaError, '60 МБ'):
+                await self.album(items)
+            self.api.call.assert_not_awaited()
+            self.assertFalse(self.folder.exists())
+
+    async def test_per_item_limit(self):
+        with patch.object(media, 'MAX_BYTES', 4):
+            items = [{'message_id': 1, 'document': {'file_id': 'a', 'file_size': 5}}]
+            with self.assertRaisesRegex(media.MediaError, '12 МБ'):
+                await self.album(items)
+            self.api.call.assert_not_awaited()
+
+    async def test_more_than_ten_items_rejected(self):
+        items = [{'message_id': i, 'photo': [{'file_id': str(i), 'width': 1, 'height': 1}]} for i in range(11)]
+        with self.assertRaisesRegex(media.MediaError, '10'):
+            await self.album(items)
+        self.api.call.assert_not_awaited()
+
+    async def test_album_without_media_or_only_voice_is_rejected(self):
+        items = [{'message_id': 1, 'text': 'привет'}, {'message_id': 2, 'voice': {'file_id': 'v'}}]
+        with self.assertRaises(media.MediaError):
+            await self.album(items)
+        self.api.call.assert_not_awaited()

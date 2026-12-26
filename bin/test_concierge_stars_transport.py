@@ -90,11 +90,12 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         from email.policy import default
         photo = b'\xff\xd8\xff\r\n\x00\x01\xff\xd9'
         buttons = {'inline_keyboard':[[{'text':'Открыть','web_app':{'url':'https://example.org/'}}]]}
-        body,ctype = t._media_form(dict(chat_id=U,photo=photo,caption='Тест',reply_markup=buttons),'photo')
+        body,ctype = t._media_form(dict(chat_id=U,photo=photo,caption='Тест',reply_markup=buttons,protect_content=True),'photo')
         msg = BytesParser(policy=default).parsebytes(f'Content-Type: {ctype}\r\n\r\n'.encode()+body)
         parts = {p.get_param('name',header='content-disposition'):p.get_payload(decode=True) for p in msg.iter_parts()}
         self.assertEqual(parts['photo'],photo)
         self.assertEqual(parts['caption'].decode(),'Тест')
+        self.assertIs(json.loads(parts['protect_content']),True)
         self.assertEqual(json.loads(parts['reply_markup']),buttons)
         self.assertEqual(parts['chat_id'],str(U).encode())
 

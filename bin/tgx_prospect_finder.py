@@ -99,6 +99,12 @@ TEMPLATE = re.compile(r'\b(?:шаблон\w*|образ(?:цу|ец)|templates?)
 MATERIAL = re.compile(r'(?:текст\w*|материал\w*|контент\w*|контент[- ]план|структур\w*)\s+(?:(?:уже|и фото)\s+)?(?:есть|готов\w*|дадим|предостав\w*|пришл\w*)|(?:готов\w*|дадим|предостав\w*|пришл\w*)\s+(?:весь\s+)?(?:текст\w*|материал\w*|контент\w*|структур\w*)|\b(?:provided|existing|supplied|ready) (?:copy|assets|content)|\b(?:copy|assets|content) (?:is |are )?(?:ready|provided|supplied)')
 UNIT = re.compile(r'(?<![\w.,])(?P<count>\d{1,5}|одн[аоу]|один|one|a single)(?:\s*[-–—]\s*(?P<upper>\d{1,5}))?\s*[- ]?\s*(?P<unit>карточ(?:ек|ки|ку|ка)|слайд(?:ов|а)?|писем|письм[аоу]|cards?|slides?|emails?|newsletters?)(?!\w)')
 
+EXCLUDE = re.compile(
+    r'маркетплейс|wildberries|вайлдбер|карточ\w*\s+(?:для\s+)?товар|товарн\w*\s+карточ|'
+    r'\b(?:ozon|озон|wb|вб)\b|'
+    r'\b(?:казино|casino|gambl\w*|беттинг|betting|ставк[аи]\s+на\s+спорт|'
+    r'букмекер\w*|bookmaker|лотере\w*|lottery|покер|poker|slots?|слот(?:ы|ов)?)\b')
+
 # Negative evidence vetoes the entire post, not only the application paragraph.
 VETO = re.compile(r'''
     \b(?:закрыт\w*|неактуаль\w*|не\s+актуаль\w*|стоп[- ]?(?:набор|отклик)\w*|нашли\s+\w+|исполнитель\s+найден|обновление\s*:|отбой|выполнен\w*|отклики\s+не\s+принима\w*|closed|filled|expired|no\s+longer|not\s+(?:hiring|accepting))\b
@@ -171,6 +177,7 @@ def parse_post(msg, source, *, now=None, max_age_days=7, sources=()):
         return None
     text = _contact_text(msg)
     if (not text or VETO.search(text) or AMOUNT.search(text) or not BUYER.search(text)
+            or EXCLUDE.search(text)
             or not PAID.search(text) or len(OPENING.findall(text)) > 1):
         return None
     handles = MENTION.findall(text)
@@ -206,7 +213,7 @@ async def _resolve(client, name):
         return None
 
 
-async def find(client, sources: list[str], *, max_age_days: int = 7, limit: int = 40) -> list[dict]:
+async def find(client, sources: list[str], *, max_age_days: int = 7, limit: int = 40, review=None) -> list[dict]:
     """Scan up to `limit` latest posts per allowlisted username; propagate transport/flood errors."""
     if (not isinstance(sources, list) or len(sources) > MAX_SOURCES
             or type(limit) is not int or not 1 <= limit <= MAX_POSTS
@@ -218,14 +225,27 @@ async def find(client, sources: list[str], *, max_age_days: int = 7, limit: int 
     now = time.time()
     briefs, humans, found = {}, {}, []
     for name in names:
-        channel = await _resolve(client, name)
+        # Telethon resolves string usernames over the network even when the
+        # channel is in the session. Refresh by ID, then verify its current name.
+        if review is not None:
+            try:
+                channel = await client.get_entity(await client.get_input_entity('@'+name))
+            except (ValueError, errors.UsernameInvalidError, errors.UsernameNotOccupiedError,
+                    errors.ChannelPrivateError, errors.ChannelInvalidError):
+                continue
+        else:
+            channel = await _resolve(client, name)
         if not public_broadcast(channel, name) or await source_status(client, channel) != 'eligible':
             continue
         async for msg in client.iter_messages(channel, limit=limit):
             if msg.date and msg.date.timestamp() < now - max_age_days * 86400:
                 break
+            if not isinstance(msg.peer_id, types.PeerChannel) or msg.peer_id.channel_id != channel.id:
+                continue
             candidate = parse_post(msg, name, now=now, max_age_days=max_age_days, sources=names)
-            if not candidate or msg.peer_id.channel_id != channel.id:
+            if not candidate:
+                if review is not None:
+                    review(msg, name)
                 continue
             key = candidate['brief_hash']
             previous = briefs.get(key)

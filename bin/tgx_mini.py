@@ -19,7 +19,7 @@ REMOTE = 'sudo -n -u miniwatch /usr/bin/python3 -IB /usr/local/lib/mini-orders/o
 
 
 def request(action,data):
-    if action not in ('snapshot','tasks','answer','receive'):
+    if action not in ('snapshot','tasks','answer','receive','goal'):
         raise ValueError('invalid endpoint')
     response=subprocess.run(SSH+[REMOTE+action],input=json.dumps(data).encode(),stdout=subprocess.PIPE,
                             check=True,timeout=25 if action=='receive' else 10,stderr=subprocess.DEVNULL)

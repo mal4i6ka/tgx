@@ -61,24 +61,45 @@ async def tick(root, account, client, db, manual, emit):
     from tgx_prospect_send import apply, reconcile
     from tgx_prospect_finder import find
     now = int(time.time())
-    if now - (setting(db,'hunt_refresh') or 0) >= 600 and db.execute('SELECT 1 FROM pitches WHERE account=? LIMIT 1',(account,)).fetchone():
+    # The operator reserves before uploading an album. A scan during that upload
+    # must not postpone receipt verification until the next ten-minute refresh.
+    due = now - (setting(db,'hunt_refresh') or 0) >= 600
+    pending = db.execute("""SELECT peer FROM pitches WHERE account=? AND
+        ((state='reserved' AND created<=?) OR (state='review' AND ? AND created>=?))
+        ORDER BY created DESC LIMIT 4""",(account,now-8,due,now-86400)).fetchall()
+    for peer, in pending:
+        result = await reconcile(client,db,account,peer)
+        if result['state']=='sent':
+            due = True
+        else:
+            with db:
+                db.execute("UPDATE pitches SET state='review' WHERE account=? AND peer=? AND state='reserved' AND created<?",(account,peer,now-300))
+    if due and db.execute('SELECT 1 FROM pitches WHERE account=? LIMIT 1',(account,)).fetchone():
         with db: put_setting(db,'hunt_refresh',now)
-        for peer, in db.execute("SELECT peer FROM pitches WHERE account=? AND state IN ('review','reserved') AND created>=? ORDER BY created DESC LIMIT 4",(account,now-86400)):
-            await reconcile(client,db,account,peer)
         replies = await refresh(client,db,account)
         if replies: emit('prospect_replies', new=replies)
-    if not enabled(root,account) or now - (setting(db,'hunt_scan') or 0) < SCAN_INTERVAL: return
+    if not enabled(root,account): return
     from tgx_concierge_worker import closed
+    from tgx_five import active, completed, scan, INTERVAL
+    pilot = active(root,account)
+    if now - (setting(db,'hunt_scan') or 0) < (INTERVAL if pilot else SCAN_INTERVAL): return
+    if pilot and completed(db,account): return
     with db: put_setting(db,'hunt_scan',now)
     sources, offers = campaign(root)
     count, last = db.execute('SELECT count(*),max(created) FROM pitches WHERE account=? AND created>?',(account,now-86400)).fetchone()
-    if count>=DAILY_LIMIT or (last and now-last<MIN_GAP): return
-    candidates = await find(client,sources,max_age_days=7,limit=90)
+    capped = count>=DAILY_LIMIT or (last and now-last<MIN_GAP)
+    if not pilot and capped: return
+    if pilot:
+        candidates = await scan(client,db,account,sources,now)
+    else:
+        candidates = await find(client,sources,max_age_days=7,limit=90)
+    if capped: return
     emit('prospect_scan', candidates=len(candidates))
     for c in candidates:
         if c['peer_id'] in manual or closed(db,c['peer_id']): continue
         with edit_lock(root):
-            if not enabled(root,account): return
+            if not enabled(root,account) or pilot != active(root,account): return
+            if pilot and completed(db,account): return
             current_sources,current_offers = campaign(root)
             if (sources,offers)!=(current_sources,current_offers): return
             offer = choose(db,account,offers,c['kind'])
