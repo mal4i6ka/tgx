@@ -2,7 +2,7 @@
   "layer": 233,
   "telethon": "1.46.0",
   "bot_api": "10.5",
-  "checked_at": "2026-12-21",
+  "checked_at": "2026-12-26",
   "bot_api_release_date": "2026-11-22",
   "changelog": "https://core.telegram.org/bots/api-changelog",
   "sdk": {
@@ -18,7 +18,7 @@
   },
   "upstream_layer": 237,
   "upstream_layer_source": "tdesktop api.tl, 2026-12-03 (235: 38dc2f5b, 236: 69d6e8ce), 2026-12-07 (237: 0828b3c1)",
-  "pending": "слои 234–237 ждут Telethon (на PyPI 1.46.0, слой 233); inviteUsersToBot, aicompose.setChatStyle, фильтры getForumTopics (234) и reportNotSpam (235) обойдены вручную в bin/tgx_tl_compat.py; feed.* (в 237 — настройки ленты, перевод постов, скрытые каналы), виджеты профиля бота, dialog/peerSettings.spam, authorization.sim_bind_primary (237) — ждут Telethon; привязка к SIM (account.*SimBind*, 237) — неприменима терминалу; стейкинг и подарки — решает человек",
+  "pending": "слои 234–237 ждут Telethon (на PyPI 1.46.0, слой 233); dialog/peerSettings.spam (235), authorization.sim_bind_primary (237) — поля ответов, без подъёма слоя соединения не приходят; стейкинг и подарки — решает человек. Остальное обойдено (handwritten_tl) или неприменимо (not_applicable)",
   "handwritten_tl": {
     "module": "bin/tgx_tl_compat.py",
     "methods": {
@@ -29,6 +29,19 @@
       ],
       "235": [
         "messages.reportNotSpam"
+      ],
+      "237": [
+        "feed.getFeed",
+        "feed.readFeed",
+        "feed.getForYou",
+        "feed.getInterestCategories",
+        "feed.setInterestCategories",
+        "feed.likePost",
+        "feed.dislikePost",
+        "feed.getSettings",
+        "feed.setForYouSettings",
+        "feed.getHiddenChannels",
+        "feed.setChannelHidden"
       ]
     }
   },
@@ -41,7 +54,13 @@
       "account.getSimBindState",
       "account.reportSimState",
       "account.reportSimBindDiagnostics",
-      "updateSimBindState"
+      "updateSimBindState",
+      "messages.reportFeedEvents",
+      "feed.getSponsoredMessages",
+      "feed.setSelectedTab",
+      "feed.setExpandedView",
+      "feed.translatePosts",
+      "bots.*ProfileWidget*"
     ]
   }
 }
