@@ -1,9 +1,9 @@
-"""Вызовы слоёв 234–235, до которых Telethon ещё не дошёл.
+"""Вызовы слоёв 234–237, до которых Telethon ещё не дошёл.
 
-УБРАТЬ, КОГДА TELETHON ДОЙДЁТ ДО СЛОЯ 235: тогда модуль отдаёт классы самого
+УБРАТЬ, КОГДА TELETHON ДОЙДЁТ ДО СЛОЯ 237: тогда модуль отдаёт классы самого
 Telethon, а этот файл можно удалить, заменив импорты на `functions.*`/`types.*`.
 Каждый класс помнит свой слой: Telethon на 234 возьмёт свои классы слоя 234,
-а `reportNotSpam` (235) останется ручным.
+а `reportNotSpam` (235) и лента `feed.*` (237) останутся ручными.
 
 Зачем вообще обходить. Слой 234 вышел 22.11.2026, Telethon на PyPI остановился
 на 233. Официальные клиенты уже умеют то, что ниже, — и tgx без этого модуля
@@ -15,7 +15,8 @@ Telethon, а этот файл можно удалить, заменив имп�
   сам отбирает закрытые/открытые темы и темы с иконкой, а не мы постранично;
 * `messages.reportNotSpam` (слой 235, 03.12.2026) — «Это не спам»: снять с
   чата отметку спама, которую поставил сам Telegram. Официальные клиенты
-  показывают кнопку над таким чатом; tgx умел только пожаловаться.
+  показывают кнопку над таким чатом; tgx умел только пожаловаться;
+* `feed.*` (слой 237, 07.12.2026) — лента каналов «Подписки» и «Для вас».
 
 Как это устроено. Классы написаны так же, как их генерирует Telethon
 (`CONSTRUCTOR_ID`, `SUBCLASS_OF_ID`, `_bytes`, `from_reader`), и
@@ -34,7 +35,10 @@ Telethon, а этот файл можно удалить, заменив имп�
 
 from __future__ import annotations
 
+import re
 import struct
+import zlib
+from types import SimpleNamespace
 from typing import Any, Optional
 
 from telethon.tl import functions, types
@@ -283,3 +287,168 @@ SCHEMA = {
                             "offset_id:int offset_topic:int limit:int = messages.ForumTopics",
     _ReportNotSpamRequest: "messages.reportNotSpam peer:InputPeer = Bool",
 }
+
+
+# --- лента каналов, слой 237 -------------------------------------------------
+#
+# Типов и методов два десятка, поэтому классы собираются из строк схемы, а не
+# пишутся по одному: формат у них общий, и ошибиться в нём можно лишь однажды.
+# Строки — дословно из api.tl Telegram Desktop.
+
+FEED_LAYER = 237
+HANDWRITTEN_FEED = TELETHON_LAYER < FEED_LAYER
+
+FEED_TL = """
+updateReadFeed#74585fb1 flags:# filter_id:int max_position:FeedPosition unread_count:flags.0?int unread_muted_count:flags.0?int = Update
+updateForYouSettings#b61725ae settings:FeedSettings = Update
+feedPosition#5059dc73 date:int peer:Peer id:int = FeedPosition
+feedSourcesSettings#13e71cbc flags:# exclude_archive:flags.0?true filter_ids:flags.1?Vector<int> = FeedSourcesSettings
+feedSettings#721251fe flags:# exclude_archive:flags.0?true open_added:flags.1?true expanded_view:flags.4?true filter_ids:Vector<int> for_you_translate_to_lang:flags.2?string for_you_do_not_translate_langs:flags.3?Vector<string> = FeedSettings
+feedItemMessage#7e73b3a5 message:Message = FeedItem
+feedItemMessageGroup#652f4c71 messages:Vector<Message> = FeedItem
+feedItemInterestCategories#6be7187b = FeedItem
+feed.feedMessagesNotModified#c7a196e2 settings:FeedSettings = feed.FeedMessages
+feed.feedMessages#b5704d14 flags:# settings:FeedSettings max_position:flags.0?FeedPosition min_position:flags.1?FeedPosition read_max_position:flags.2?FeedPosition messages:Vector<Message> chats:Vector<Chat> users:Vector<User> = feed.FeedMessages
+feed.forYouFeed#bea16ebd flags:# items:Vector<FeedItem> chats:Vector<Chat> users:Vector<User> recommendation_id:flags.0?long = feed.ForYouFeed
+feed.interestCategory#6c4666e3 flags:# id:int title:string emoji:flags.0?string emoji_document_id:flags.1?long = feed.InterestCategory
+feed.interestCategoriesNotModified#79cf2195 = feed.InterestCategories
+feed.interestCategories#ecb62fa0 categories:Vector<feed.InterestCategory> selected:Vector<int> = feed.InterestCategories
+feed.hiddenChannel#b1e5b0c4 peer:Peer hidden_at:int = feed.HiddenChannel
+feed.hiddenChannels#a5c48fa count:int items:Vector<feed.HiddenChannel> chats:Vector<Chat> users:Vector<User> next_offset:string = feed.HiddenChannels
+---functions---
+feed.getFeed#9be28f71 flags:# offset_to_max_read:flags.3?true filter_id:int settings:flags.4?FeedSourcesSettings offset_position:flags.0?FeedPosition add_offset:int limit:int max_position:flags.1?FeedPosition min_position:flags.2?FeedPosition hash:long = feed.FeedMessages
+feed.readFeed#b436c1ff filter_id:int max_position:FeedPosition = Updates
+feed.getForYou#33b8e5eb flags:# refresh:flags.1?true query:flags.0?string limit:int = feed.ForYouFeed
+feed.getInterestCategories#ba7a1dba hash:long = feed.InterestCategories
+feed.setInterestCategories#9f2958dc category_ids:Vector<int> = Bool
+feed.likePost#1b4b627e peer:InputPeer msg_id:int = Bool
+feed.dislikePost#4d70175c peer:InputPeer msg_id:int = Bool
+feed.getSettings#c840bdc7 = FeedSettings
+feed.setForYouSettings#de270467 flags:# translate_to_lang:flags.0?string do_not_translate_langs:flags.1?Vector<string> = FeedSettings
+feed.getHiddenChannels#ed7bf82b flags:# query:flags.0?string offset:string limit:int = feed.HiddenChannels
+feed.setChannelHidden#1e9646f1 channel:InputChannel hidden:Bool = Bool
+"""
+
+
+def _write(kind: str, name: str, value: Any) -> bytes:
+    if kind.startswith("Vector<"):
+        return (_VECTOR + struct.pack("<i", len(value))
+                + b"".join(_write(kind[7:-1], "", item) for item in value))
+    if kind == "int":
+        return TLObject.serialize_datetime(value) if name == "date" else struct.pack("<i", value)
+    if kind == "long":
+        return struct.pack("<q", value)
+    if kind == "string":
+        return TLObject.serialize_bytes(value)
+    if kind == "Bool":
+        return _bool(value)
+    return value._bytes()
+
+
+def _read(kind: str, name: str, reader: Any) -> Any:
+    if kind.startswith("Vector<"):
+        reader.read_int()
+        return [_read(kind[7:-1], "", reader) for _ in range(reader.read_int())]
+    if kind == "int":
+        return reader.tgread_date() if name == "date" else reader.read_int()
+    if kind == "long":
+        return reader.read_long()
+    if kind == "string":
+        return reader.tgread_string()
+    if kind == "Bool":
+        return reader.tgread_bool()
+    return reader.tgread_object()
+
+
+def _plain(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+    return value.to_dict() if isinstance(value, TLObject) else value
+
+
+def _from_schema(line: str, base: type) -> type:
+    """Класс по строке схемы — с тем же видом снаружи, что у сгенерированных."""
+    left, result = line.split(" = ")
+    head, *params = left.split()
+    full, number = head.split("#")
+    # (имя, бит флага или None, тип); сами flags:# — не поле, а их сумма
+    fields = []
+    for param in params:
+        name, kind = param.split(":")
+        if kind == "#":
+            continue
+        match = re.fullmatch(r"flags\.(\d+)\?(.+)", kind)
+        fields.append((name, int(match[1]), match[2]) if match else (name, None, kind))
+    has_flags = "flags:#" in params
+    short = full.rsplit(".", 1)[-1]
+    public = short[0].upper() + short[1:] + ("Request" if base is TLRequest else "")
+
+    def __init__(self, **values):
+        unknown = set(values) - {name for name, _, _ in fields}
+        missing = {name for name, bit, _ in fields if bit is None} - set(values)
+        if unknown or missing:
+            raise TypeError(f"{public}: лишнее {sorted(unknown)}, не хватает {sorted(missing)}")
+        for name, _, _ in fields:
+            setattr(self, name, values.get(name))
+
+    def present(self, name, kind):
+        value = getattr(self, name)
+        return bool(value) if kind == "true" else value is not None
+
+    def _bytes(self):
+        out = [struct.pack("<I", self.CONSTRUCTOR_ID)]
+        if has_flags:
+            out.append(struct.pack("<I", sum(
+                {1 << bit for name, bit, kind in fields
+                 if bit is not None and present(self, name, kind)})))
+        for name, bit, kind in fields:
+            if kind != "true" and (bit is None or present(self, name, kind)):
+                out.append(_write(kind, name, getattr(self, name)))
+        return b"".join(out)
+
+    def from_reader(cls, reader):
+        flags = reader.read_int(signed=False) if has_flags else 0
+        values = {}
+        for name, bit, kind in fields:
+            if kind == "true":
+                values[name] = bool(flags & (1 << bit))
+            elif bit is None or flags & (1 << bit):
+                values[name] = _read(kind, name, reader)
+        return cls(**values)
+
+    def to_dict(self):
+        return {"_": public, **{name: _plain(getattr(self, name)) for name, _, _ in fields}}
+
+    async def resolve(self, client, utils):
+        for name, _, kind in fields:
+            convert = {"InputPeer": utils.get_input_peer,
+                       "InputChannel": utils.get_input_channel}.get(kind)
+            if convert:
+                setattr(self, name, convert(await client.get_input_entity(getattr(self, name))))
+
+    body = {"CONSTRUCTOR_ID": int(number, 16), "SUBCLASS_OF_ID": zlib.crc32(result.encode()),
+            "__doc__": line, "__init__": __init__, "_bytes": _bytes, "to_dict": to_dict,
+            "from_reader": classmethod(from_reader)}
+    if base is TLRequest:
+        body["resolve"] = resolve
+    return type("_" + public, (base,), body)
+
+
+#: Собранные вручную классы ленты по имени, как их назвал бы Telethon.
+FEED_CLASSES: dict[str, type] = {}
+_types_part, _functions_part = FEED_TL.split("---functions---")
+for _part, _base in ((_types_part, TLObject), (_functions_part, TLRequest)):
+    for _line in filter(None, map(str.strip, _part.splitlines())):
+        _cls = _from_schema(_line, _base)
+        FEED_CLASSES[_cls.__name__[1:]] = _cls
+        SCHEMA[_cls] = re.sub(r"#[0-9a-f]+ ", " ", _line, count=1)
+
+if HANDWRITTEN_FEED:
+    feed: Any = SimpleNamespace(**FEED_CLASSES)
+    for _cls in FEED_CLASSES.values():
+        tlobjects.setdefault(_cls.CONSTRUCTOR_ID, _cls)
+else:  # Telethon дошёл до слоя 237
+    feed = SimpleNamespace(**{
+        _name: getattr(functions.feed, _name) if _name.endswith("Request")
+        else getattr(types, _name, None) or getattr(types.feed, _name)
+        for _name in FEED_CLASSES})

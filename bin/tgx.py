@@ -38,6 +38,7 @@ import tgx_calls
 import tgx_callweb
 import tgx_confirm
 import tgx_contacts
+import tgx_feed
 import tgx_folders
 import tgx_format
 import tgx_forum
@@ -3654,6 +3655,57 @@ async def cmd_inline(args: argparse.Namespace) -> None:
         await client.disconnect()
 
 
+async def cmd_feed(args: argparse.Namespace) -> None:
+    """Лента каналов: «Подписки» и «Для вас»."""
+    command = args.feedcmd
+    client = await make_client(receive_updates=False)
+    try:
+        await ensure_login(client)
+        feed = tgx_feed.Feed(client, lambda m: (
+            m.message or rich_body(m) or media_label(m) or service_body(m)))
+        channel = await resolve_peer(client, args.channel) if getattr(args, "channel", None) else None
+
+        if command == "added":
+            rows = await feed.added(limit=args.limit)
+            for row in rows:
+                if not args.jsonl:
+                    row["новое"] = "●" if row["новое"] else ""
+            print_jsonl(rows) if args.jsonl else print_table(
+                rows, ["новое", "date", "канал", "адрес", "id", "text"], title="лента · подписки")
+        elif command == "for-you":
+            found = await feed.for_you(limit=args.limit, query=args.query or "",
+                                       refresh=args.refresh)
+            rows = found["посты"]
+            print_jsonl(rows) if args.jsonl else print_table(
+                rows, ["date", "канал", "адрес", "id", "text"], title="лента · для вас")
+            if found["спрашивает интересы"]:
+                render.hint("подборку можно настроить: `tgx feed interests`")
+        elif command == "mark-read":
+            render.emit(await feed.mark_read(channel, args.id))
+        elif command in ("like", "dislike"):
+            render.emit(await feed.rate(channel, args.id, like=command == "like"))
+        elif command in ("interests", "set-interests"):
+            rows = (await feed.interests() if command == "interests"
+                    else await feed.set_interests(args.id))
+            print_jsonl(rows) if args.jsonl else print_table(
+                rows, ["id", "интерес", "выбран"], title="интересы для ленты")
+        elif command == "hidden":
+            rows = await feed.hidden(limit=args.limit, query=args.query or "")
+            print_jsonl(rows) if args.jsonl else print_table(
+                rows, ["канал", "адрес", "скрыт"], title="скрыты из «Для вас»")
+        elif command in ("hide", "unhide"):
+            render.emit(await feed.hide(channel, hidden=command == "hide"))
+        elif command == "settings":
+            render.emit(await feed.settings())
+        elif command == "configure":
+            render.emit(await feed.configure(
+                archive=None if args.archive is None else args.archive == "on",
+                folders=[] if args.all_channels else args.folder,
+                translate_to="" if args.no_translate else args.translate_to))
+    finally:
+        await client.disconnect()
+
+
 async def cmd_safety(args: argparse.Namespace) -> None:
     """Блокировки, жалобы и уборка — почти всё через подтверждение."""
     command = args.safetycmd
@@ -4846,7 +4898,7 @@ GROUPS = [
     ("звонки", ["call"]),
     ("безопасность", ["security"]),
     ("аккаунт", ["auth", "me", "config", "profile", "profile-get", "profile-edit", "profile-photo-set", "profile-photos", "profile-photo-delete"]),
-    ("чаты и папки", ["dialogs", "folders", "folder-upsert"]),
+    ("чаты и папки", ["dialogs", "folders", "folder-upsert", "feed"]),
     ("сообщения", ["history", "search", "send", "edit", "delete", "forward", "react", "pin", "pinned", "todo", "todo-check", "todo-add", "format", "export", "message-get", "message-click"]),
     ("каналы и статистика", ["stats", "stickers"]),
     ("каналы", ["channel-create", "channel-info", "channel-edit", "channel-slowmode",
@@ -5114,6 +5166,54 @@ def build_parser() -> argparse.ArgumentParser:
     i_wa.add_argument("--open", action="store_true", help="сразу открыть в браузере")
     i_wa.add_argument("--as", dest="as_", choices=list(tgx_inline.PLATFORMS),
                       help="какой платформой представиться")
+
+    fd = sub.add_parser("feed", help="лента каналов: подписки и «Для вас»")
+    fd_sub = fd.add_subparsers(dest="feedcmd", required=True)
+    fd.set_defaults(func=cmd_feed)
+
+    f_ad = fd_sub.add_parser("added", help="посты ваших каналов одной лентой, новые сверху")
+    f_ad.add_argument("--limit", type=int, default=30)
+    f_ad.add_argument("--jsonl", action="store_true")
+    f_fy = fd_sub.add_parser("for-you", help="подборка Telegram, в том числе из чужих каналов")
+    f_fy.add_argument("--query", help="искать по подборке")
+    f_fy.add_argument("--refresh", action="store_true", help="собрать подборку заново")
+    f_fy.add_argument("--limit", type=int, default=20)
+    f_fy.add_argument("--jsonl", action="store_true")
+
+    f_mr = fd_sub.add_parser(
+        "mark-read", help="прочитать подписки до этого поста — и всё, что старше, во всех каналах")
+    f_mr.add_argument("channel")
+    f_mr.add_argument("id", type=int)
+    for f_name, f_help in (("like", "больше такого в «Для вас»"),
+                           ("dislike", "меньше такого в «Для вас»")):
+        f_rt = fd_sub.add_parser(f_name, help=f_help)
+        f_rt.add_argument("channel")
+        f_rt.add_argument("id", type=int)
+
+    f_in = fd_sub.add_parser("interests", help="темы, по которым собирается «Для вас»")
+    f_in.add_argument("--jsonl", action="store_true")
+    f_si = fd_sub.add_parser("set-interests", help="выбрать темы — прежний выбор заменяется целиком")
+    f_si.add_argument("id", type=int, nargs="+", help="номера из `feed interests`")
+    f_si.add_argument("--jsonl", action="store_true")
+
+    f_hd = fd_sub.add_parser("hidden", help="каналы, скрытые из «Для вас»")
+    f_hd.add_argument("--query", help="искать по названию")
+    f_hd.add_argument("--limit", type=int, default=100)
+    f_hd.add_argument("--jsonl", action="store_true")
+    for f_name, f_help in (("hide", "не предлагать канал в «Для вас»; подписка остаётся"),
+                           ("unhide", "снова предлагать канал в «Для вас»")):
+        fd_sub.add_parser(f_name, help=f_help).add_argument("channel")
+
+    fd_sub.add_parser("settings", help="настройки ленты")
+    f_cf = fd_sub.add_parser("configure", help="откуда брать «Подписки» и переводить ли «Для вас»")
+    f_cf.add_argument("--archive", choices=["on", "off"], help="показывать каналы из архива")
+    f_src = f_cf.add_mutually_exclusive_group()
+    f_src.add_argument("--folder", type=int, action="append",
+                       help="только каналы этой папки (id из `tgx folders`); можно повторять")
+    f_src.add_argument("--all-channels", action="store_true", help="снова все каналы")
+    f_tr = f_cf.add_mutually_exclusive_group()
+    f_tr.add_argument("--translate-to", metavar="ЯЗЫК", help="переводить «Для вас», например ru")
+    f_tr.add_argument("--no-translate", action="store_true", help="не переводить")
 
     sf = sub.add_parser("safety", help="блокировки, жалобы, уборка переписки")
     sf_sub = sf.add_subparsers(dest="safetycmd", required=True)
@@ -8195,7 +8295,7 @@ async def amain() -> None:
 # Errors these modules raise are already written for a person to read; a stack
 # trace on top of them only hides the sentence that explains what to do.
 SPOKEN_ERRORS = (PeerError, tgx_article.ArticleError, tgx_bots.BotError, tgx_business.BusinessError, tgx_calls.CallError, tgx_confirm.ConfirmError, tgx_contacts.ContactError,
-                 tgx_banner.BannerError, tgx_folders.FolderError, tgx_forum.ForumError, tgx_guard.GuardError, tgx_net.NetError, tgx_pay.PayError, tgx_pending.PendingError, tgx_poll.PollError,
+                 tgx_banner.BannerError, tgx_feed.FeedError, tgx_folders.FolderError, tgx_forum.ForumError, tgx_guard.GuardError, tgx_net.NetError, tgx_pay.PayError, tgx_pending.PendingError, tgx_poll.PollError,
                  tgx_profile.ProfileError,
                  tgx_account.AccountError, tgx_msgextra.MsgError, tgx_ai.AIError, tgx_chatx.ChatXError, tgx_takeout.TakeoutError, tgx_triage.TriageError, tgx_notify.NotifyError, tgx_safety.SafetyError, tgx_groups.GroupError, tgx_chanadmin.ChanError, tgx_windows.WindowError, tgx_inline.InlineError, tgx_rich.RichError, tgx_security.SecurityError, tgx_stats.StatsError, tgx_stickers.StickerError,
                  tgx_stories.StoryError,

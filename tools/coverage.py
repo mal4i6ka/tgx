@@ -18,6 +18,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "bin"))
 src = "".join(p.read_text() for p in (ROOT / "bin").glob("*.py"))
 direct = set(re.findall(r"functions\.(\w+)\.(\w+)Request", src))
+# лента до слоя 237 вызывается через ручные классы из tgx_tl_compat
+direct |= {("feed", name) for name in re.findall(r"tgx_tl_compat\.feed\.(\w+)Request", src)}
 from telethon.tl import functions
 
 # --- правила отнесения -------------------------------------------------------
@@ -98,6 +100,13 @@ NA = {  # неприменимо к терминальному клиенту �
  ("messages","GetEmojiURL"),
 }
 NA |= {
+ # лента (слой 237): телеметрия просмотров и реклама tgx не нужны, вкладка и
+ # развёрнутый вид — настройки окна, перевод поста уже есть (messages.translateText)
+ ("messages","ReportFeedEvents"),("feed","GetSponsoredMessages"),
+ ("feed","SetSelectedTab"),("feed","SetExpandedView"),("feed","TranslatePosts"),
+ # виджет в профиле бота — та же HTML-страница, что и виджет в сообщении
+ ("bots","GetProfileWidgetQueryAnswer"),("bots","EditProfileWidgetData"),
+ ("bots","EditProfileWidgetChatData"),("bots","GetProfileWidgetPublicData"),
  # кошелёк TON самохранимый: эти методы принимают подписанное сообщение блокчейна
  # или ключевой материал. Описаний нет, проверить можно только деньгами — tgx
  # их не собирает и отказывает словами (`tgx wallet send` и др.)
@@ -114,7 +123,7 @@ NA |= {
  ("toncenter","GetStreamingUrl"),
 }
 DEFAULT = ["payments", "messages", "channels", "account", "phone", "stories",
-           "contacts", "bots", "chatlists", "stickers", "stats", "wallet", "toncenter"]
+           "contacts", "bots", "chatlists", "stickers", "stats", "wallet", "toncenter", "feed"]
 WANT = sys.argv[1:] or DEFAULT
 ONE = len(sys.argv) > 1
 print(f"{'раздел':10} {'есть':>6} {'обёртки':>8} {'н/п':>5} {'пробел':>7}  {'по делу':>8}")
