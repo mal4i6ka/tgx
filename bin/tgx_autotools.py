@@ -21,6 +21,8 @@ from typing import Any, Callable, Iterator
 # Диалог с пользователем или бесконечный цикл — инструментом быть не может.
 SKIP = {("ui",), ("auth",), ("agent",), ("live",), ("banner",), ("tl-schema",), ("concierge", "run")}
 SKIP.update({('concierge', name) for name in ('stars-listen','stars-refund','sbp-setup','sbp-send')})
+# Ключ API вводит человек: через агента он осел бы в переписке.
+SKIP.add(("ai", "provider-connect"))
 
 # Аргументы, которые в MCP не имеют смысла: вывод и так разбирается машиной.
 DROP = {"jsonl", "json"}

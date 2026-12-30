@@ -1041,7 +1041,7 @@ async def _run_cli(path: tuple[str, ...], picks: dict[str, Any], values: dict[st
         raise TgxError("Режим TGX_MCP_PEERS не разрешает команды мониторинга всего аккаунта")
     if path == ("watch",) and not values.get("once"):
         raise TgxError("Для MCP используйте watch с once; фоновый монитор запускается из терминала")
-    if path[:1] not in _READING and path not in _CONCIERGE_READ | _FEED_READ:
+    if path[:1] not in _READING and path not in _CONCIERGE_READ | _FEED_READ | _AI_READ:
         _check_writes()
     if path[:1] == ("concierge",) and path[-1] not in ("init", "add", "prospects"):
         # These local operations do not need the MCP Telegram session.
@@ -1077,6 +1077,7 @@ _READING = {("me",), ("dialogs",), ("folders",), ("history",), ("search",), ("to
 _CONCIERGE_READ = {("concierge", leaf) for leaf in ("status", "log", "profiles", "review", "preview", "prospects", "creatives", "stars-status", "stars-events")}
 
 _FEED_READ = {("feed", leaf) for leaf in ("added", "for-you", "interests", "hidden", "settings")}
+_AI_READ = {("ai", leaf) for leaf in ("provider", "providers", "models")}
 
 
 def _register_cli_tools() -> int:
@@ -1085,7 +1086,7 @@ def _register_cli_tools() -> int:
     tgx.SESSION = SESSION
     registered = 0
     for tool in tgx_autotools.build(tgx.build_parser, _run_cli):
-        annotation = READ if tool["path"] in _CONCIERGE_READ | _FEED_READ else WRITE
+        annotation = READ if tool["path"] in _CONCIERGE_READ | _FEED_READ | _AI_READ else WRITE
         server.tool(annotations=annotation, description=tool["description"],
                     name=tool["name"])(tool["function"])
         registered += 1

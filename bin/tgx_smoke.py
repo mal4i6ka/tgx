@@ -5030,6 +5030,89 @@ async def feed_regression() -> None:
     check("при списке разрешённых чатов лента агенту закрыта", refused)
 
 
+async def ai_provider_regression() -> None:
+    """Свой ИИ-провайдер: классы слоя 239, страницы моделей, порядок настроек и ключ."""
+    from telethon.extensions import BinaryReader
+    from telethon.tl.alltlobjects import LAYER
+
+    import tgx
+    import tgx_ai
+    import tgx_autotools
+    import tgx_mcp
+    import tgx_tl_compat as C
+
+    A, H = C.agent, C.AGENT_CLASSES
+    check("agent.* руками — только пока Telethon ниже 239", C.HANDWRITTEN_AGENT == (LAYER < 239))
+    settings = H["Settings"](keys=[H["ProviderKey"](provider="acme", key_last4="wxyz",
+                                                    date_connected=1_800_000_000)],
+                             active_provider="acme", model="m1", model_name="Модель",
+                             effort_supported=True)
+    samples = [
+        settings, H["GetSettingsRequest"](), H["GetProvidersRequest"](hash=1 << 40),
+        H["ConnectRequest"](provider="acme", key="k"),
+        H["GetModelsRequest"](provider="acme", offset="2", limit=5),
+        H["Providers"](hash=1, providers=[H["AgentProvider"](
+            id="acme", title="Acme", vendor="Acme Inc", key_url="https://example.com",
+            icon_emoji_id=7)]),
+        H["Models"](models=[H["AgentModel"](id="m1", name="Модель", effort_supported=True)],
+                    next_offset="2"),
+    ]
+    for obj in samples:
+        raw = bytes(obj)
+        reader = BinaryReader(raw)
+        reader.read_int()
+        back = type(obj).from_reader(reader)
+        check(f"agent {type(obj).__name__[1:]} читается обратно тем же",
+              bytes(back) == raw and not reader.read())
+
+    sent = []
+    fail = None
+
+    class Server:
+        async def __call__(self, request):
+            sent.append(request)
+            if fail:
+                raise fail
+            if "GetModels" in type(request).__name__:
+                start = int(request.offset or 0)
+                return A.Models(models=[A.AgentModel(id=f"m{n}", name=f"М{n}")
+                                        for n in range(start, start + 2)],
+                                next_offset=str(start + 2) if start < 4 else None)
+            return settings
+
+    provider = tgx_ai.Provider(Server())
+    row = await provider.status()
+    check("без ответа об усилии показываем medium, от ключа — последние знаки",
+          row["усилие"] == "medium" and row["ключи"][0]["ключ"] == "…wxyz")
+    rows = await provider.models("acme", limit=10)
+    check("модели собираются со всех страниц", [r["id"] for r in rows] == [f"m{n}" for n in range(6)])
+    check("--limit режет список моделей", len(await provider.models("acme", limit=3)) == 3)
+    sent.clear()
+    await provider.choose(effort="fast", model="m1", provider="acme")
+    check("сначала провайдер, потом модель, потом усилие",
+          [type(r).__name__.lstrip("_") for r in sent]
+          == ["SetActiveProviderRequest", "SetModelRequest", "SetEffortRequest"])
+    sent.clear()
+    said = []
+    for call in (lambda: provider.choose(), lambda: provider.connect("acme", "  ")):
+        try:
+            await call()
+        except tgx_ai.AIError as exc:
+            said.append(str(exc))
+    check("пустой выбор и пустой ключ не уходят на сервер", len(said) == 2 and not sent)
+    fail, said = RuntimeError("RPCError 400: AGENT_NOT_AVAILABLE"), ""
+    try:
+        await provider.status()
+    except tgx_ai.AIError as exc:
+        said = str(exc)
+    check("закрытый раздел объясняется словами", "недоступен" in said)
+
+    names = {tool["name"] for tool in tgx_autotools.build(tgx.build_parser, None)}
+    check("ключ API через агента не вводится, статус виден",
+          "cli_ai_provider_connect" not in names and "cli_ai_provider" in names
+          and ("ai", "provider") in tgx_mcp._AI_READ)
+
+
 async def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     scratch_regression()
@@ -5043,6 +5126,7 @@ async def main() -> int:
     await forum_regression()
     await tl_compat_regression()
     await feed_regression()
+    await ai_provider_regression()
     await transcribe_regression()
     await guard_regression()
     await contacts_regression()

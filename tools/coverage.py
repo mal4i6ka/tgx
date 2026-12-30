@@ -19,7 +19,8 @@ sys.path.insert(0, str(ROOT / "bin"))
 src = "".join(p.read_text() for p in (ROOT / "bin").glob("*.py"))
 direct = set(re.findall(r"functions\.(\w+)\.(\w+)Request", src))
 # лента до слоя 237 вызывается через ручные классы из tgx_tl_compat
-direct |= {("feed", name) for name in re.findall(r"tgx_tl_compat\.feed\.(\w+)Request", src)}
+# (и свой ИИ-провайдер до слоя 239)
+direct |= set(re.findall(r"(?:tgx_tl_compat\.)?\b(feed|agent)\.(\w+)Request\b", src))
 from telethon.tl import functions
 
 # --- правила отнесения -------------------------------------------------------
@@ -100,6 +101,12 @@ NA = {  # неприменимо к терминальному клиенту �
  ("messages","GetEmojiURL"),
 }
 NA |= {
+ # привязка SIM-карты (слои 237–239) — в компьютере её нет
+ ("account","RequestSimBind"),("account","ConfirmSimBind"),
+ ("account","RequestSimBindOutbound"),("account","ConfirmSimBindOutbound"),
+ ("account","RequestSimBindNative"),("account","ConfirmSimBindNative"),
+ ("account","GetSimBindState"),("account","ReportSimState"),("account","ReportSimStatus"),
+ ("account","ReportSimBindDiagnostics"),
  # лента (слой 237): телеметрия просмотров и реклама tgx не нужны, вкладка и
  # развёрнутый вид — настройки окна, перевод поста уже есть (messages.translateText)
  ("messages","ReportFeedEvents"),("feed","GetSponsoredMessages"),
@@ -123,7 +130,7 @@ NA |= {
  ("toncenter","GetStreamingUrl"),
 }
 DEFAULT = ["payments", "messages", "channels", "account", "phone", "stories",
-           "contacts", "bots", "chatlists", "stickers", "stats", "wallet", "toncenter", "feed"]
+           "contacts", "bots", "chatlists", "stickers", "stats", "wallet", "toncenter", "feed", "agent"]
 WANT = sys.argv[1:] or DEFAULT
 ONE = len(sys.argv) > 1
 print(f"{'раздел':10} {'есть':>6} {'обёртки':>8} {'н/п':>5} {'пробел':>7}  {'по делу':>8}")
@@ -149,6 +156,6 @@ reach=T[0]+T[1]; useful=reach+T[3]
 print(f"{'итого':10} {T[0]:6} {T[1]:8} {T[2]:5} {T[3]:7}  {reach/useful*100:7.0f}%")
 print("\n(«по делу» = покрыто / (покрыто + пробелы), без неприменимого)\n")
 for ns in WANT:
-    if gaps.get(ns) and (ONE or len(WANT) <= 14):
+    if gaps.get(ns) and (ONE or len(WANT) <= len(DEFAULT)):
         print(f"### {ns} — пробелы ({len(gaps[ns])})")
         print(", ".join(sorted(gaps[ns])), "\n")
