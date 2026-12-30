@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 import tgx_net
@@ -26,6 +27,14 @@ HINTS = {
     "INPUT_TEXT_EMPTY": "нечего переводить",
     "TRANSLATE_REQ_INVALID": "перевод здесь недоступен",
     "AI_COMPOSE_UNAVAILABLE": "правка текста недоступна на этом аккаунте",
+    "AGENT_NOT_AVAILABLE": "свой ИИ-провайдер этому аккаунту пока недоступен — "
+                           "Telegram раздел для него не открыл",
+    "AGENT_KEY_INVALID": "провайдер не принял ключ",
+    "AGENT_KEY_MISSING": "сначала подключите ключ: `tgx ai provider-connect ПРОВАЙДЕР`",
+    "AGENT_PROVIDER_UNAVAILABLE": "провайдер не ответил — попробуйте позже",
+    "AGENT_PROVIDER_INVALID": "такого провайдера нет; посмотрите `tgx ai providers`",
+    "AGENT_MODEL_INVALID": "эта модель недоступна; посмотрите `tgx ai models ПРОВАЙДЕР`",
+    "AGENT_EFFORT_INVALID": "эта модель такого усилия не умеет",
     "PREMIUM_ACCOUNT_REQUIRED": "нужен Telegram Premium",
     "MESSAGE_EMPTY": "нечего править — текст пустой",
     "MESSAGE_TOO_LONG": "текст длиннее, чем сервер берётся править",
@@ -322,3 +331,101 @@ class ChatStyle:
         return {"стиль": {k: v for k, v in (
             ("тон", tone), ("перевод", to_lang),
             ("эмодзи", emojify), ("вычитка", proofread)) if v}}
+
+
+#: Ступени усилия, какими их знает Telegram Desktop; без ответа сервера — medium.
+EFFORTS = ("fast", "medium", "expert", "ultra")
+MODELS_PAGE = 50
+
+
+class Provider:
+    """Свой ИИ-провайдер для чат-бота Telegram (слой 239).
+
+    Бот работает на вашей подписке: вы отдаёте Telegram ключ API, а он ходит к
+    провайдеру от вашего имени. Ключ хранится у Telegram, обратно приходят только
+    последние четыре знака. Telethon до слоя 239 не дошёл — вызовы из
+    `tgx_tl_compat`.
+    """
+
+    def __init__(self, client: Any) -> None:
+        self.client = client
+
+    async def _call(self, request: Any) -> Any:
+        try:
+            return await self.client(request)
+        except Exception as exc:
+            raise _explain(exc) from exc
+
+    @staticmethod
+    def _settings(result: Any) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "провайдер": result.active_provider or "не выбран",
+            "модель": result.model_name or result.model or "не выбрана",
+            "ключи": [{"провайдер": key.provider, "ключ": f"…{key.key_last4}",
+                       "подключён": datetime.fromtimestamp(
+                           key.date_connected, timezone.utc).isoformat()}
+                      for key in result.keys]}
+        if result.model:
+            row["id модели"] = result.model
+        if result.effort_supported:
+            row["усилие"] = result.effort or "medium"
+        return row
+
+    async def status(self) -> dict[str, Any]:
+        import tgx_tl_compat
+
+        return self._settings(await self._call(tgx_tl_compat.agent.GetSettingsRequest()))
+
+    async def catalog(self) -> list[dict[str, Any]]:
+        import tgx_tl_compat
+
+        result = await self._call(tgx_tl_compat.agent.GetProvidersRequest(hash=0))
+        return [{"id": p.id, "название": p.title, "компания": p.vendor, "где взять ключ": p.key_url}
+                for p in getattr(result, "providers", None) or []]
+
+    async def models(self, provider: str, *, query: str = "", limit: int = 20) -> list[dict[str, Any]]:
+        import tgx_tl_compat
+
+        rows: list[dict[str, Any]] = []
+        offset = None
+        while len(rows) < limit:
+            page = await self._call(tgx_tl_compat.agent.GetModelsRequest(
+                provider=provider, query=query or None, offset=offset,
+                limit=min(limit - len(rows), MODELS_PAGE)))
+            rows += [{"id": m.id, "название": m.name, "описание": m.description or "",
+                      "усилие": bool(m.effort_supported)} for m in page.models]
+            # Повтор того же смещения означал бы бесконечный цикл.
+            if not page.models or not page.next_offset or page.next_offset == offset:
+                break
+            offset = page.next_offset
+        return rows[:limit]
+
+    async def connect(self, provider: str, key: str) -> dict[str, Any]:
+        import tgx_tl_compat
+
+        if not key.strip():
+            raise AIError("ключ пустой")
+        return self._settings(await self._call(tgx_tl_compat.agent.ConnectRequest(
+            provider=provider, key=key.strip())))
+
+    async def disconnect(self, provider: str) -> dict[str, Any]:
+        import tgx_tl_compat
+
+        return self._settings(await self._call(
+            tgx_tl_compat.agent.DisconnectRequest(provider=provider)))
+
+    async def choose(self, *, provider: str = "", model: str = "",
+                     effort: str = "") -> dict[str, Any]:
+        """Провайдер, модель, усилие — в этом порядке: каждое зависит от предыдущего."""
+        import tgx_tl_compat
+
+        agent = tgx_tl_compat.agent
+        steps = [request for value, request in (
+            (provider, lambda: agent.SetActiveProviderRequest(provider=provider)),
+            (model, lambda: agent.SetModelRequest(model=model)),
+            (effort, lambda: agent.SetEffortRequest(effort=effort))) if value]
+        if not steps:
+            raise AIError("что выбрать? укажите --provider, --model или --effort")
+        for step in steps:
+            result = await self._call(step())
+        return self._settings(result)

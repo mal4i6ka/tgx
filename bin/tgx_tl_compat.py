@@ -1,9 +1,10 @@
-"""Вызовы слоёв 234–237, до которых Telethon ещё не дошёл.
+"""Вызовы слоёв 234–239, до которых Telethon ещё не дошёл.
 
-УБРАТЬ, КОГДА TELETHON ДОЙДЁТ ДО СЛОЯ 237: тогда модуль отдаёт классы самого
+УБРАТЬ, КОГДА TELETHON ДОЙДЁТ ДО СЛОЯ 239: тогда модуль отдаёт классы самого
 Telethon, а этот файл можно удалить, заменив импорты на `functions.*`/`types.*`.
 Каждый класс помнит свой слой: Telethon на 234 возьмёт свои классы слоя 234,
-а `reportNotSpam` (235) и лента `feed.*` (237) останутся ручными.
+а `reportNotSpam` (235), лента `feed.*` (237) и `agent.*` (239) останутся
+ручными.
 
 Зачем вообще обходить. Слой 234 вышел 22.11.2026, Telethon на PyPI остановился
 на 233. Официальные клиенты уже умеют то, что ниже, — и tgx без этого модуля
@@ -16,7 +17,9 @@ Telethon, а этот файл можно удалить, заменив имп�
 * `messages.reportNotSpam` (слой 235, 03.12.2026) — «Это не спам»: снять с
   чата отметку спама, которую поставил сам Telegram. Официальные клиенты
   показывают кнопку над таким чатом; tgx умел только пожаловаться;
-* `feed.*` (слой 237, 07.12.2026) — лента каналов «Подписки» и «Для вас».
+* `feed.*` (слой 237, 07.12.2026) — лента каналов «Подписки» и «Для вас»;
+* `agent.*` (слой 239, 25.12.2026) — свой ИИ-провайдер для чат-бота Telegram:
+  ключ, модель и усилие.
 
 Как это устроено. Классы написаны так же, как их генерирует Telethon
 (`CONSTRUCTOR_ID`, `SUBCLASS_OF_ID`, `_bytes`, `from_reader`), и
@@ -434,21 +437,54 @@ def _from_schema(line: str, base: type) -> type:
     return type("_" + public, (base,), body)
 
 
-#: Собранные вручную классы ленты по имени, как их назвал бы Telethon.
-FEED_CLASSES: dict[str, type] = {}
-_types_part, _functions_part = FEED_TL.split("---functions---")
-for _part, _base in ((_types_part, TLObject), (_functions_part, TLRequest)):
-    for _line in filter(None, map(str.strip, _part.splitlines())):
-        _cls = _from_schema(_line, _base)
-        FEED_CLASSES[_cls.__name__[1:]] = _cls
-        SCHEMA[_cls] = re.sub(r"#[0-9a-f]+ ", " ", _line, count=1)
+def _section(schema: str, name: str, handwritten: bool) -> tuple[dict[str, type], Any]:
+    """Раздел схемы → (ручные классы, действующие классы).
 
-if HANDWRITTEN_FEED:
-    feed: Any = SimpleNamespace(**FEED_CLASSES)
-    for _cls in FEED_CLASSES.values():
-        tlobjects.setdefault(_cls.CONSTRUCTOR_ID, _cls)
-else:  # Telethon дошёл до слоя 237
-    feed = SimpleNamespace(**{
-        _name: getattr(functions.feed, _name) if _name.endswith("Request")
-        else getattr(types, _name, None) or getattr(types.feed, _name)
-        for _name in FEED_CLASSES})
+    Ключ — имя, как его назвал бы Telethon. Действующие — ручные, пока Telethon
+    ниже нужного слоя, а дальше его собственные.
+    """
+    classes: dict[str, type] = {}
+    for part, base in zip(schema.split("---functions---"), (TLObject, TLRequest)):
+        for line in filter(None, map(str.strip, part.splitlines())):
+            cls = _from_schema(line, base)
+            classes[cls.__name__[1:]] = cls
+            SCHEMA[cls] = re.sub(r"#[0-9a-f]+ ", " ", line, count=1)
+    if handwritten:
+        for cls in classes.values():
+            tlobjects.setdefault(cls.CONSTRUCTOR_ID, cls)
+        return classes, SimpleNamespace(**classes)
+    methods, objects = getattr(functions, name), getattr(types, name)
+    return classes, SimpleNamespace(**{
+        key: getattr(methods, key) if key.endswith("Request")
+        else getattr(types, key, None) or getattr(objects, key) for key in classes})
+
+
+#: Собранные вручную классы ленты по имени, как их назвал бы Telethon.
+FEED_CLASSES, feed = _section(FEED_TL, "feed", HANDWRITTEN_FEED)
+
+
+# --- свой ИИ для чат-бота Telegram, слой 239 ---------------------------------
+
+AGENT_LAYER = 239
+HANDWRITTEN_AGENT = TELETHON_LAYER < AGENT_LAYER
+
+AGENT_TL = """
+agentProvider#47327c87 flags:# models_searchable:flags.0?true id:string title:string vendor:string key_url:string icon_emoji_id:flags.1?long = agent.Provider
+agent.providersNotModified#43f756ad = agent.Providers
+agent.providers#872297f2 hash:long providers:Vector<agent.Provider> = agent.Providers
+agent.providerKey#784d7e10 provider:string key_last4:string date_connected:int = agent.ProviderKey
+agent.settings#41ff3dd7 flags:# effort_supported:flags.4?true keys:Vector<agent.ProviderKey> active_provider:flags.0?string model:flags.1?string model_name:flags.2?string effort:flags.3?string = agent.Settings
+agentModel#d5d43c2a flags:# effort_supported:flags.2?true id:string name:string description:flags.0?string icon_emoji_id:flags.1?long = agent.Model
+agent.models#32d50b38 flags:# models:Vector<agent.Model> next_offset:flags.0?string = agent.Models
+---functions---
+agent.getProviders#ce0e7413 hash:long = agent.Providers
+agent.getSettings#fb0f9757 = agent.Settings
+agent.connect#ff2471ec provider:string key:string = agent.Settings
+agent.disconnect#9abcf719 provider:string = agent.Settings
+agent.setActiveProvider#bcb25188 provider:string = agent.Settings
+agent.setModel#217e5447 model:string = agent.Settings
+agent.setEffort#78f1d2c7 effort:string = agent.Settings
+agent.getModels#e8d52912 flags:# provider:string query:flags.0?string offset:flags.1?string limit:int = agent.Models
+"""
+
+AGENT_CLASSES, agent = _section(AGENT_TL, "agent", HANDWRITTEN_AGENT)

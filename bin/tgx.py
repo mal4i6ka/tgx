@@ -3527,6 +3527,34 @@ async def cmd_ai(args: argparse.Namespace) -> None:
         render.emit(await _with_user(apply))
         return
 
+    if command == "provider":
+        render.emit(await _with_user(lambda c: tgx_ai.Provider(c).status()))
+        return
+
+    if command == "providers":
+        render.emit({"провайдеры": await _with_user(lambda c: tgx_ai.Provider(c).catalog())})
+        return
+
+    if command == "models":
+        render.emit({"модели": await _with_user(lambda c: tgx_ai.Provider(c).models(
+            args.provider, query=args.query or "", limit=args.limit))})
+        return
+
+    if command == "provider-connect":
+        # Спрашиваем ключ до подключения: иначе сессия занята, пока его ищут.
+        key = read_secret(f"ключ API {args.provider} (уйдёт в Telegram): ", "TGX_AI_PROVIDER_KEY")
+        render.emit(await _with_user(lambda c: tgx_ai.Provider(c).connect(args.provider, key)))
+        return
+
+    if command == "provider-disconnect":
+        render.emit(await _with_user(lambda c: tgx_ai.Provider(c).disconnect(args.provider)))
+        return
+
+    if command == "provider-set":
+        render.emit(await _with_user(lambda c: tgx_ai.Provider(c).choose(
+            provider=args.provider or "", model=args.model or "", effort=args.effort or "")))
+        return
+
     if command == "tone-delete":
         await gated_or_die(None, args, f"удалить свой тон «{args.tone}»",
                            "тон исчезнет у всех, кто его установил", danger=True)
@@ -6063,6 +6091,26 @@ def build_parser() -> argparse.ArgumentParser:
     a_style.add_argument("--emojify", action="store_true", help="расставлять эмодзи")
     a_style.add_argument("--proofread", action="store_true", help="вычитывать")
     a_style.add_argument("--clear", action="store_true", help="снять стиль с чата")
+
+    ai_sub.add_parser("provider", help="свой ИИ для чат-бота Telegram: ключи, модель, усилие")
+    ai_sub.add_parser("providers", help="каких ИИ-провайдеров можно подключить")
+
+    a_md = ai_sub.add_parser("models", help="модели провайдера")
+    a_md.add_argument("provider", help="id из `tgx ai providers`")
+    a_md.add_argument("--query", help="искать по названию")
+    a_md.add_argument("--limit", type=int, default=20)
+
+    a_pc = ai_sub.add_parser("provider-connect",
+                             help="отдать Telegram свой ключ API (ввод скрыт)")
+    a_pc.add_argument("provider", help="id из `tgx ai providers`")
+
+    a_pd = ai_sub.add_parser("provider-disconnect", help="удалить свой ключ из Telegram")
+    a_pd.add_argument("provider")
+
+    a_ps = ai_sub.add_parser("provider-set", help="выбрать провайдера, модель, усилие")
+    a_ps.add_argument("--provider", help="какой из подключённых сделать активным")
+    a_ps.add_argument("--model", help="id из `tgx ai models`")
+    a_ps.add_argument("--effort", choices=tgx_ai.EFFORTS, help="сколько модели думать")
 
     a_del = ai_sub.add_parser("tone-delete",
                               help="удалить свой тон насовсем (требует подтверждения)")

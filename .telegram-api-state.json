@@ -2,7 +2,7 @@
   "layer": 233,
   "telethon": "1.46.0",
   "bot_api": "10.5",
-  "checked_at": "2026-12-26",
+  "checked_at": "2026-12-30",
   "bot_api_release_date": "2026-11-22",
   "changelog": "https://core.telegram.org/bots/api-changelog",
   "sdk": {
@@ -16,9 +16,9 @@
     "telethon": "1.45.0",
     "bot_api": "10.4"
   },
-  "upstream_layer": 237,
-  "upstream_layer_source": "tdesktop api.tl, 2026-12-03 (235: 38dc2f5b, 236: 69d6e8ce), 2026-12-07 (237: 0828b3c1)",
-  "pending": "слои 234–237 ждут Telethon (на PyPI 1.46.0, слой 233); dialog/peerSettings.spam (235), authorization.sim_bind_primary (237) — поля ответов, без подъёма слоя соединения не приходят; стейкинг и подарки — решает человек. Остальное обойдено (handwritten_tl) или неприменимо (not_applicable)",
+  "upstream_layer": 239,
+  "upstream_layer_source": "tdesktop api.tl, 2026-12-03 (235: 38dc2f5b, 236: 69d6e8ce), 2026-12-07 (237: 0828b3c1), 2026-12-25 (238: 84ce1079, 239: 4dbe8a81)",
+  "pending": "слои 234–239 ждут Telethon (на PyPI 1.46.0, слой 233; в ветке v1 на Codeberg — 239 с 2026-12-29); dialog/peerSettings.spam (235), authorization.sim_bind_primary (237), таймкоды расшифровки и формы видеосообщений (239) — поля, без подъёма слоя соединения не приходят; contacts.block.until_date, bots.setBotInfo с картинкой, messages.translateText.ref (238–239) — Telegram Desktop 7.6 первые два не использует, третий не описан; стейкинг, подарки и fragment.assignUsername — решает человек. Остальное обойдено (handwritten_tl) или неприменимо (not_applicable)",
   "handwritten_tl": {
     "module": "bin/tgx_tl_compat.py",
     "methods": {
@@ -42,6 +42,16 @@
         "feed.setForYouSettings",
         "feed.getHiddenChannels",
         "feed.setChannelHidden"
+      ],
+      "239": [
+        "agent.getProviders",
+        "agent.getSettings",
+        "agent.connect",
+        "agent.disconnect",
+        "agent.setActiveProvider",
+        "agent.setModel",
+        "agent.setEffort",
+        "agent.getModels"
       ]
     }
   },
@@ -61,6 +71,12 @@
       "feed.setExpandedView",
       "feed.translatePosts",
       "bots.*ProfileWidget*"
+    ],
+    "239": [
+      "account.requestSimBindNative",
+      "account.confirmSimBindNative",
+      "account.reportSimStatus"
     ]
-  }
+  },
+  "telethon_branch_layer": 239
 }
